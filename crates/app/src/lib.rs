@@ -8,7 +8,10 @@
 //! - UI: `insigh-gfx` raylib-style immediate-mode interface.
 
 pub mod shared;
+pub mod story_ui;
 pub mod ui;
+#[cfg(target_os = "windows")]
+pub mod win32_editor;
 #[cfg(target_os = "linux")]
 pub mod x11_editor;
 
@@ -33,12 +36,13 @@ fn lookup_hub(key: usize) -> Option<Arc<SharedHub>> {
 }
 
 use insigh_dsp::{
-    AnalysisSnapshot, Analyzer, AnalyzerConfig, ChannelLayout, Outputs, SpectrumFrame,
-    SpectrogramRow, VecPoint,
+    AnalysisSnapshot, Analyzer, AnalyzerConfig, ChannelLayout, Outputs, Slot, SpectrumFrame,
+    SpectrogramRow, VecPoint, WavePeak,
 };
+use insigh_lint::{DeliveryProfile, LintEngine, LintProfile, ReferenceProfile, StoryStore, export_to_cache};
 use insigh_rt::{Consumer, Producer, TripleConsumer, TripleProducer, ring, triple_buffer};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use truce::prelude::*;
 
@@ -66,6 +70,19 @@ pub enum WorkerCmd {
     SetAnalysisMode(insigh_dsp::AnalysisMode),
     /// Switch Fourier / spectral transform algorithm (STFT / CQT / PSD / HARM).
     SetTransformMode(insigh_dsp::TransformMode),
+    /// Re-prepare sample rate, channel count, and layout on the worker thread (Phase 0 fix).
+    Prepare {
+        /// Active host sample rate.
+        sample_rate: f64,
+        /// Active host channel count.
+        channels: usize,
+        /// Active channel layout.
+        layout: ChannelLayout,
+    },
+    /// Change mastering linter delivery + tonal reference profile.
+    SetLintProfile(LintProfile),
+    /// Export the current take's lint report as JSON into the centralized cache dir.
+    ExportReport,
 }
 
 /// Serializable per-instance UI & analysis state persisted across editor close/open and DAW project save/load.
@@ -103,6 +120,10 @@ pub struct UiState {
     pub distance: f32,
     /// 3D height gain scale.
     pub height_scale: f32,
+    /// Delivery lint profile index (0=Spotify .. 9=Vinyl).
+    pub delivery_profile: u8,
+    /// Tonal reference profile index (0=Commercial45 .. 3=Acoustic).
+    pub reference_profile: u8,
 }
 
 impl Default for UiState {
@@ -124,6 +145,8 @@ impl Default for UiState {
             pitch: 0.48,
             distance: 1.72,
             height_scale: 0.58,
+            delivery_profile: 0,
+            reference_profile: 0,
         }
     }
 }
@@ -134,7 +157,7 @@ impl UiState {
 
     /// Encode to a compact versioned byte blob for `PluginLogic::save_state`.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + 1 + 12 + 16);
+        let mut out = Vec::with_capacity(4 + 1 + 12 + 16 + 2);
         out.extend_from_slice(Self::MAGIC);
         out.push(Self::VERSION);
         out.push(self.tab);
@@ -153,6 +176,8 @@ impl UiState {
         out.extend_from_slice(&self.pitch.to_le_bytes());
         out.extend_from_slice(&self.distance.to_le_bytes());
         out.extend_from_slice(&self.height_scale.to_le_bytes());
+        out.push(self.delivery_profile);
+        out.push(self.reference_profile);
         out
     }
 
@@ -164,6 +189,11 @@ impl UiState {
         }
         let read_f32 = |off: usize| -> f32 {
             f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        };
+        let (delivery_profile, reference_profile) = if bytes.len() >= 35 {
+            (bytes[33], bytes[34])
+        } else {
+            (0, 0)
         };
         Some(Self {
             tab: bytes[5],
@@ -182,6 +212,8 @@ impl UiState {
             pitch: read_f32(21),
             distance: read_f32(25),
             height_scale: read_f32(29),
+            delivery_profile,
+            reference_profile,
         })
     }
 }
@@ -200,6 +232,10 @@ pub struct SharedHub {
     pub cmd_tx: std::sync::Mutex<Producer<WorkerCmd>>,
     /// Persisted UI/analysis preferences (survives editor close/reopen and DAW save/load).
     pub ui_state: std::sync::Mutex<UiState>,
+    /// Shared rolling timeline & mastering lint report store (survives editor close/reopen).
+    pub story: Arc<std::sync::Mutex<StoryStore>>,
+    /// Lock-free signal from audio thread when host channel count changes (0 = unchanged).
+    pub requested_channels: Arc<AtomicUsize>,
     /// Audio-thread ring drop counter.
     pub dropped_samples: AtomicU64,
 }
@@ -231,6 +267,7 @@ pub struct Insigh {
 }
 
 impl Insigh {
+    #[allow(clippy::too_many_arguments)]
     fn spawn_worker(
         sample_rate: f64,
         channels: usize,
@@ -241,36 +278,100 @@ impl Insigh {
         mut row_tx: Producer<SpectrogramRow>,
         mut vec_tx: TripleProducer<Vec<VecPoint>>,
         mut cmd_rx: Consumer<WorkerCmd>,
+        story: Arc<std::sync::Mutex<StoryStore>>,
+        requested_channels: Arc<AtomicUsize>,
         stop: Arc<AtomicBool>,
     ) -> JoinHandle<()> {
         thread::Builder::new()
             .name("insigh-worker".into())
             .spawn(move || {
+                let mut cur_sr = sample_rate;
+                let mut cur_ch = channels.max(1);
+                let mut cur_layout = layout;
                 let mut analyzer = Analyzer::new();
                 analyzer.prepare(
-                    sample_rate,
-                    channels,
+                    cur_sr,
+                    cur_ch,
                     &AnalyzerConfig {
-                        layout,
+                        layout: cur_layout,
                         ..AnalyzerConfig::default()
                     },
                 );
-                let mut chunk = vec![0.0f32; 4096 * channels.max(1)];
+                let mut chunk = vec![0.0f32; 4096 * cur_ch];
                 let mut snap = AnalysisSnapshot::default();
                 let mut spec = SpectrumFrame::default();
                 let mut vec_pts = Vec::<VecPoint>::with_capacity(2048);
+                let mut slot_batch = Vec::<Slot>::with_capacity(32);
+                let mut wave_batch = Vec::<WavePeak>::with_capacity(320);
 
                 while !stop.load(Ordering::Acquire) {
+                    // Check lock-free audio-thread channel-count change signal
+                    let req_ch = requested_channels.swap(0, Ordering::AcqRel);
+                    if req_ch > 0 && req_ch != cur_ch {
+                        cur_ch = req_ch.clamp(1, insigh_dsp::MAX_CHANNELS);
+                        cur_layout = cur_layout.reconcile(cur_ch);
+                        // Discard stale interleaved samples from previous channel count
+                        while audio_rx.pop_slice(&mut chunk) > 0 {}
+                        chunk.resize(4096 * cur_ch, 0.0);
+                        analyzer.reprepare(cur_sr, cur_ch, cur_layout);
+                        if let Ok(mut st) = story.lock() {
+                            st.reset(cur_sr, cur_ch);
+                        }
+                    }
+
                     while let Some(cmd) = cmd_rx.pop() {
                         match cmd {
-                            WorkerCmd::ResetIntegrated => analyzer.reset_integrated(),
-                            WorkerCmd::SetLayout(l) => analyzer.set_layout(l),
+                            WorkerCmd::ResetIntegrated => {
+                                analyzer.reset_integrated();
+                                if let Ok(mut st) = story.lock() {
+                                    st.reset(cur_sr, cur_ch);
+                                }
+                            }
+                            WorkerCmd::Prepare {
+                                sample_rate: sr,
+                                channels: ch,
+                                layout: lay,
+                            } => {
+                                cur_sr = sr.max(8_000.0);
+                                cur_ch = ch.clamp(1, insigh_dsp::MAX_CHANNELS);
+                                cur_layout = lay.reconcile(cur_ch);
+                                while audio_rx.pop_slice(&mut chunk) > 0 {}
+                                chunk.resize(4096 * cur_ch, 0.0);
+                                analyzer.reprepare(cur_sr, cur_ch, cur_layout);
+                                if let Ok(mut st) = story.lock() {
+                                    st.reset(cur_sr, cur_ch);
+                                }
+                            }
+                            WorkerCmd::SetLayout(l) => {
+                                cur_layout = l.reconcile(cur_ch);
+                                analyzer.set_layout(cur_layout);
+                            }
                             WorkerCmd::SetSpectralEnabled(e) => analyzer.set_spectral_enabled(e),
                             WorkerCmd::SetFreqScale(s) => analyzer.set_freq_scale(s),
                             WorkerCmd::SetDecayRate(r) => analyzer.set_decay_rate(r),
                             WorkerCmd::SetFftConfig(sz, win) => analyzer.set_fft_config(sz, win),
                             WorkerCmd::SetAnalysisMode(m) => analyzer.set_analysis_mode(m),
                             WorkerCmd::SetTransformMode(t) => analyzer.set_transform_mode(t),
+                            WorkerCmd::SetLintProfile(p) => {
+                                analyzer.set_true_peak_ceiling_db(
+                                    p.delivery.true_peak_ceiling(f32::NEG_INFINITY),
+                                );
+                                if let Ok(mut st) = story.lock() {
+                                    st.set_profile(p);
+                                    LintEngine::evaluate(&mut st);
+                                }
+                            }
+                            WorkerCmd::ExportReport => {
+                                if let Ok(mut st) = story.lock() {
+                                    LintEngine::evaluate(&mut st);
+                                    let slice: Vec<Slot> = st.slots.iter().copied().collect();
+                                    if let Ok(path) = export_to_cache(&st.report, &slice) {
+                                        st.last_export_path =
+                                            Some(path.to_string_lossy().into_owned());
+                                        st.version = st.version.wrapping_add(1);
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -282,9 +383,17 @@ impl Insigh {
                         }
                         read_any = true;
                         vec_pts.clear();
+                        slot_batch.clear();
+                        wave_batch.clear();
                         let prev_seq = spec.seq;
                         let mut push_row = |r: &SpectrogramRow| {
                             let _ = row_tx.push(*r);
+                        };
+                        let mut push_slot = |s: &Slot| {
+                            slot_batch.push(*s);
+                        };
+                        let mut push_wave = |w: &WavePeak| {
+                            wave_batch.push(*w);
                         };
                         analyzer.process(
                             &chunk[..avail],
@@ -293,9 +402,44 @@ impl Insigh {
                                 spectrum: Some(&mut spec),
                                 on_spectrogram_row: Some(&mut push_row),
                                 vectorscope: Some(&mut vec_pts),
+                                on_slot: Some(&mut push_slot),
+                                on_wave: Some(&mut push_wave),
                             },
                         );
                         snap_tx.write(snap);
+                        if !slot_batch.is_empty() || !wave_batch.is_empty() {
+                            if let Ok(mut st) = story.lock() {
+                                let mut need_lint = false;
+                                let mut w_idx = 0usize;
+                                let w_per_slot = if !slot_batch.is_empty() {
+                                    (wave_batch.len() / slot_batch.len()).max(1)
+                                } else {
+                                    wave_batch.len()
+                                };
+                                for (si, s) in slot_batch.iter().enumerate() {
+                                    let end = if si + 1 == slot_batch.len() {
+                                        wave_batch.len()
+                                    } else {
+                                        (w_idx + w_per_slot).min(wave_batch.len())
+                                    };
+                                    for w in &wave_batch[w_idx..end] {
+                                        st.push_wave(*w);
+                                    }
+                                    w_idx = end;
+                                    if st.push_slot(*s) {
+                                        need_lint = true;
+                                    }
+                                }
+                                if slot_batch.is_empty() {
+                                    for w in &wave_batch {
+                                        st.push_wave(*w);
+                                    }
+                                }
+                                if need_lint {
+                                    LintEngine::evaluate(&mut st);
+                                }
+                            }
+                        }
                         if spec.seq != prev_seq {
                             let slot = spec_tx.input_mut();
                             if slot.bins.len() != spec.bins.len() {
@@ -358,6 +502,8 @@ impl Default for Insigh {
                 vec_rx: std::sync::Mutex::new(vec_rx),
                 cmd_tx: std::sync::Mutex::new(cmd_tx),
                 ui_state: std::sync::Mutex::new(UiState::default()),
+                story: Arc::new(std::sync::Mutex::new(StoryStore::new())),
+                requested_channels: Arc::new(AtomicUsize::new(0)),
                 dropped_samples: AtomicU64::new(0),
             }),
         }
@@ -414,6 +560,8 @@ impl PluginLogic for Insigh {
         let (off_snap_tx, _) = triple_buffer(AnalysisSnapshot::default());
         let (off_row_tx, _) = ring::<SpectrogramRow>(8);
 
+        let story = Arc::new(std::sync::Mutex::new(StoryStore::new()));
+        let requested_channels = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let worker = Self::spawn_worker(
             48_000.0,
@@ -425,6 +573,8 @@ impl PluginLogic for Insigh {
             row_tx,
             vec_tx,
             cmd_rx,
+            Arc::clone(&story),
+            Arc::clone(&requested_channels),
             Arc::clone(&stop),
         );
 
@@ -435,6 +585,8 @@ impl PluginLogic for Insigh {
             vec_rx: std::sync::Mutex::new(vec_rx),
             cmd_tx: std::sync::Mutex::new(cmd_tx),
             ui_state: std::sync::Mutex::new(UiState::default()),
+            story,
+            requested_channels,
             dropped_samples: AtomicU64::new(0),
         });
         register_hub(params as *const InsighParams as usize, Arc::clone(&hub));
@@ -461,16 +613,17 @@ impl PluginLogic for Insigh {
 
     fn reset(state: &mut Self::DspState, _params: &Self::Params, config: &AudioConfig) {
         state.sample_rate = config.sample_rate;
-        state.offline_analyzer.prepare(
+        state.offline_analyzer.reprepare(
             config.sample_rate,
             state.channels,
-            &AnalyzerConfig {
-                layout: state.layout,
-                ..AnalyzerConfig::default()
-            },
+            state.layout,
         );
         if let Ok(mut cmd) = state.hub.cmd_tx.try_lock() {
-            let _ = cmd.push(WorkerCmd::ResetIntegrated);
+            let _ = cmd.push(WorkerCmd::Prepare {
+                sample_rate: config.sample_rate,
+                channels: state.channels,
+                layout: state.layout,
+            });
         }
     }
 
@@ -526,6 +679,10 @@ impl PluginLogic for Insigh {
                     3 => insigh_dsp::DecayRate::VerySlow,
                     _ => insigh_dsp::DecayRate::Medium,
                 }));
+                let _ = tx.push(WorkerCmd::SetLintProfile(LintProfile {
+                    delivery: DeliveryProfile::from_u8(ui.delivery_profile),
+                    reference: ReferenceProfile::from_u8(ui.reference_profile),
+                }));
             }
         }
         Ok(())
@@ -550,6 +707,14 @@ impl PluginLogic for Insigh {
         let num_ch = buffer.num_input_channels().min(insigh_dsp::MAX_CHANNELS);
         if num_frames == 0 || num_ch == 0 {
             return ProcessStatus::Normal;
+        }
+        if num_ch != state.channels {
+            state.channels = num_ch;
+            state.layout = state.layout.reconcile(num_ch);
+            state.hub.requested_channels.store(num_ch, Ordering::Release);
+            state
+                .offline_analyzer
+                .reprepare(state.sample_rate, num_ch, state.layout);
         }
 
         // 1. Bit-exact passthrough (no-op when buffer is in-place).
@@ -588,6 +753,8 @@ impl PluginLogic for Insigh {
                     spectrum: Some(&mut state.offline_spec_buf),
                     on_spectrogram_row: Some(&mut row_cb),
                     vectorscope: Some(&mut state.offline_vec_buf),
+                    on_slot: None,
+                    on_wave: None,
                 },
             );
             state.offline_snap_tx.write(snap);
@@ -612,7 +779,11 @@ impl PluginLogic for Insigh {
         {
             Box::new(x11_editor::X11Editor::new(hub))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        {
+            Box::new(win32_editor::Win32Editor::new(hub))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             let _ = hub;
             Box::new(ui::NullEditor)

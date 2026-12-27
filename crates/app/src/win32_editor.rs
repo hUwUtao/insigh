@@ -1,0 +1,837 @@
+//! Native Win32 + OpenGL 3.3 Core (WGL) embedded editor for Windows CLAP/VST3 hosts.
+//!
+//! Architecture (zero extra crates, zero host-thread stalls):
+//! - Child `HWND` (`CS_OWNDC | WS_CHILD | WS_VISIBLE`) is created on the host UI thread
+//!   in `open()` so Win32 parent/child input queues stay clean.
+//! - `WndProc` pushes mouse/wheel/resize events into a lock-free `insigh_rt` SPSC queue.
+//! - A dedicated 60 FPS render thread (`insigh-win32-gl`) owns the WGL OpenGL 3.3 Core
+//!   context (`wglCreateContextAttribsARB` + `GlBackend` + `SwapBuffers`), falling back
+//!   automatically to GDI `StretchDIBits` (`SoftwareBackend`) if WGL 3.3 is unavailable.
+
+use crate::ui::AnalyzerView;
+use crate::{SharedHub, WorkerCmd};
+use insigh_gfx::{App, Draw, GlBackend, Gpu, SoftwareBackend, Vec2};
+use insigh_rt::{Consumer, Producer, ring};
+use std::ffi::{CString, c_char, c_int, c_uint, c_void};
+use std::mem::size_of;
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use truce::core::editor::{Editor, RawWindowHandle};
+use truce::prelude::PluginContext;
+
+type HWND = *mut c_void;
+type HDC = *mut c_void;
+type HGLRC = *mut c_void;
+type HINSTANCE = *mut c_void;
+type HMODULE = *mut c_void;
+type HCURSOR = *mut c_void;
+type HBRUSH = *mut c_void;
+type HICON = *mut c_void;
+type HMENU = *mut c_void;
+type WPARAM = usize;
+type LPARAM = isize;
+type LRESULT = isize;
+type BOOL = c_int;
+type UINT = c_uint;
+type DWORD = u32;
+type WORD = u16;
+type BYTE = u8;
+type LONG = i32;
+type ATOM = u16;
+
+const CS_OWNDC: UINT = 0x0020;
+const WS_CHILD: DWORD = 0x4000_0000;
+const WS_VISIBLE: DWORD = 0x1000_0000;
+const WS_CLIPSIBLINGS: DWORD = 0x0400_0000;
+const WS_CLIPCHILDREN: DWORD = 0x0200_0000;
+const GWLP_USERDATA: c_int = -21;
+
+const WM_SIZE: UINT = 0x0005;
+const WM_ERASEBKGND: UINT = 0x0014;
+const WM_MOUSEMOVE: UINT = 0x0200;
+const WM_LBUTTONDOWN: UINT = 0x0201;
+const WM_LBUTTONUP: UINT = 0x0202;
+const WM_RBUTTONDOWN: UINT = 0x0204;
+const WM_RBUTTONUP: UINT = 0x0205;
+const WM_MBUTTONDOWN: UINT = 0x0207;
+const WM_MBUTTONUP: UINT = 0x0208;
+const WM_MOUSEWHEEL: UINT = 0x020A;
+
+const IDC_ARROW: *const u16 = 32512 as *const u16;
+
+const PFD_DRAW_TO_WINDOW: DWORD = 0x0000_0004;
+const PFD_SUPPORT_OPENGL: DWORD = 0x0000_0020;
+const PFD_DOUBLEBUFFER: DWORD = 0x0000_0001;
+const PFD_TYPE_RGBA: BYTE = 0;
+const PFD_MAIN_PLANE: BYTE = 0;
+
+const WGL_CONTEXT_MAJOR_VERSION_ARB: c_int = 0x2091;
+const WGL_CONTEXT_MINOR_VERSION_ARB: c_int = 0x2092;
+const WGL_CONTEXT_PROFILE_MASK_ARB: c_int = 0x9126;
+const WGL_CONTEXT_CORE_PROFILE_BIT_ARB: c_int = 0x0001;
+
+const BI_RGB: DWORD = 0;
+const DIB_RGB_COLORS: UINT = 0;
+const SRCCOPY: DWORD = 0x00CC_0020;
+
+#[repr(C)]
+struct WNDCLASSEXW {
+    cb_size: UINT,
+    style: UINT,
+    lpfn_wnd_proc: Option<unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT>,
+    cb_cls_extra: c_int,
+    cb_wnd_extra: c_int,
+    h_instance: HINSTANCE,
+    h_icon: HICON,
+    h_cursor: HCURSOR,
+    hbr_background: HBRUSH,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+    h_icon_sm: HICON,
+}
+
+#[repr(C)]
+struct PIXELFORMATDESCRIPTOR {
+    n_size: WORD,
+    n_version: WORD,
+    dw_flags: DWORD,
+    i_pixel_type: BYTE,
+    c_color_bits: BYTE,
+    c_red_bits: BYTE,
+    c_red_shift: BYTE,
+    c_green_bits: BYTE,
+    c_green_shift: BYTE,
+    c_blue_bits: BYTE,
+    c_blue_shift: BYTE,
+    c_alpha_bits: BYTE,
+    c_alpha_shift: BYTE,
+    c_accum_bits: BYTE,
+    c_accum_red_bits: BYTE,
+    c_accum_green_bits: BYTE,
+    c_accum_blue_bits: BYTE,
+    c_accum_alpha_bits: BYTE,
+    c_depth_bits: BYTE,
+    c_stencil_bits: BYTE,
+    c_aux_buffers: BYTE,
+    i_layer_type: BYTE,
+    b_reserved: BYTE,
+    dw_layer_mask: DWORD,
+    dw_visible_mask: DWORD,
+    dw_damage_mask: DWORD,
+}
+
+#[repr(C)]
+struct BITMAPINFOHEADER {
+    bi_size: DWORD,
+    bi_width: LONG,
+    bi_height: LONG,
+    bi_planes: WORD,
+    bi_bit_count: WORD,
+    bi_compression: DWORD,
+    bi_size_image: DWORD,
+    bi_x_pels_per_meter: LONG,
+    bi_y_pels_per_meter: LONG,
+    bi_clr_used: DWORD,
+    bi_clr_important: DWORD,
+}
+
+#[repr(C)]
+struct BITMAPINFO {
+    bmi_header: BITMAPINFOHEADER,
+    bmi_colors: [u32; 1],
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(lp_module_name: *const u16) -> HMODULE;
+    fn LoadLibraryA(lp_lib_file_name: *const c_char) -> HMODULE;
+    fn GetProcAddress(h_module: HMODULE, lp_proc_name: *const c_char) -> *const c_void;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> ATOM;
+    fn UnregisterClassW(lp_class_name: *const u16, h_instance: HINSTANCE) -> BOOL;
+    fn CreateWindowExW(
+        dw_ex_style: DWORD,
+        lp_class_name: *const u16,
+        lp_window_name: *const u16,
+        dw_style: DWORD,
+        x: c_int,
+        y: c_int,
+        n_width: c_int,
+        n_height: c_int,
+        h_wnd_parent: HWND,
+        h_menu: HMENU,
+        h_instance: HINSTANCE,
+        lp_param: *mut c_void,
+    ) -> HWND;
+    fn DestroyWindow(h_wnd: HWND) -> BOOL;
+    fn MoveWindow(
+        h_wnd: HWND,
+        x: c_int,
+        y: c_int,
+        n_width: c_int,
+        n_height: c_int,
+        b_repaint: BOOL,
+    ) -> BOOL;
+    fn DefWindowProcW(h_wnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
+    fn SetWindowLongPtrW(h_wnd: HWND, n_index: c_int, dw_new_long: isize) -> isize;
+    fn GetWindowLongPtrW(h_wnd: HWND, n_index: c_int) -> isize;
+    fn LoadCursorW(h_instance: HINSTANCE, lp_cursor_name: *const u16) -> HCURSOR;
+    fn SetCapture(h_wnd: HWND) -> HWND;
+    fn ReleaseCapture() -> BOOL;
+    fn GetDC(h_wnd: HWND) -> HDC;
+    fn ReleaseDC(h_wnd: HWND, h_dc: HDC) -> c_int;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn ChoosePixelFormat(hdc: HDC, ppfd: *const PIXELFORMATDESCRIPTOR) -> c_int;
+    fn SetPixelFormat(hdc: HDC, format: c_int, ppfd: *const PIXELFORMATDESCRIPTOR) -> BOOL;
+    fn SwapBuffers(hdc: HDC) -> BOOL;
+    fn StretchDIBits(
+        hdc: HDC,
+        x_dest: c_int,
+        y_dest: c_int,
+        dest_width: c_int,
+        dest_height: c_int,
+        x_src: c_int,
+        y_src: c_int,
+        src_width: c_int,
+        src_height: c_int,
+        lp_bits: *const c_void,
+        lpbmi: *const BITMAPINFO,
+        i_usage: UINT,
+        rop: DWORD,
+    ) -> c_int;
+}
+
+#[link(name = "opengl32")]
+unsafe extern "system" {
+    fn wglCreateContext(hdc: HDC) -> HGLRC;
+    fn wglDeleteContext(hglrc: HGLRC) -> BOOL;
+    fn wglMakeCurrent(hdc: HDC, hglrc: HGLRC) -> BOOL;
+    fn wglGetProcAddress(lpsz_proc: *const c_char) -> *const c_void;
+}
+
+type WglCreateContextAttribsArbFn =
+    unsafe extern "system" fn(HDC, HGLRC, *const c_int) -> HGLRC;
+
+#[derive(Clone, Copy)]
+enum WinEvent {
+    MouseMove(f32, f32),
+    Button { btn: u8, down: bool, x: f32, y: f32 },
+    Wheel(f32),
+    Resize(u32, u32),
+}
+
+struct WndUserData {
+    tx: Producer<WinEvent>,
+}
+
+#[inline]
+fn lparam_xy(lp: LPARAM) -> (f32, f32) {
+    let x = (lp as u32 & 0xFFFF) as i16 as f32;
+    let y = ((lp as u32 >> 16) & 0xFFFF) as i16 as f32;
+    (x, y)
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: UINT,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        return 1;
+    }
+    let ud_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WndUserData;
+    if !ud_ptr.is_null() {
+        let ud = unsafe { &mut *ud_ptr };
+        match msg {
+            WM_MOUSEMOVE => {
+                let (x, y) = lparam_xy(lparam);
+                let _ = ud.tx.push(WinEvent::MouseMove(x, y));
+                return 0;
+            }
+            WM_LBUTTONDOWN => {
+                unsafe { SetCapture(hwnd) };
+                let (x, y) = lparam_xy(lparam);
+                let _ = ud.tx.push(WinEvent::Button { btn: 1, down: true, x, y });
+                return 0;
+            }
+            WM_LBUTTONUP => {
+                unsafe { ReleaseCapture() };
+                let (x, y) = lparam_xy(lparam);
+                let _ = ud.tx.push(WinEvent::Button { btn: 1, down: false, x, y });
+                return 0;
+            }
+            WM_MBUTTONDOWN => {
+                unsafe { SetCapture(hwnd) };
+                let (x, y) = lparam_xy(lparam);
+                let _ = ud.tx.push(WinEvent::Button { btn: 2, down: true, x, y });
+                return 0;
+            }
+            WM_MBUTTONUP => {
+                unsafe { ReleaseCapture() };
+                let (x, y) = lparam_xy(lparam);
+                let _ = ud.tx.push(WinEvent::Button { btn: 2, down: false, x, y });
+                return 0;
+            }
+            WM_RBUTTONDOWN => {
+                unsafe { SetCapture(hwnd) };
+                let (x, y) = lparam_xy(lparam);
+                let _ = ud.tx.push(WinEvent::Button { btn: 3, down: true, x, y });
+                return 0;
+            }
+            WM_RBUTTONUP => {
+                unsafe { ReleaseCapture() };
+                let (x, y) = lparam_xy(lparam);
+                let _ = ud.tx.push(WinEvent::Button { btn: 3, down: false, x, y });
+                return 0;
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam >> 16) as u16 as i16) as f32 / 120.0;
+                let _ = ud.tx.push(WinEvent::Wheel(delta));
+                return 0;
+            }
+            WM_SIZE => {
+                let nw = (lparam as u32 & 0xFFFF).max(1);
+                let nh = ((lparam as u32 >> 16) & 0xFFFF).max(1);
+                let _ = ud.tx.push(WinEvent::Resize(nw, nh));
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Embedded Win32 editor with dedicated 60 FPS OpenGL 3.3 Core (WGL) render thread
+/// and automatic GDI `StretchDIBits` fallback.
+pub struct Win32Editor {
+    width: Arc<AtomicU32>,
+    height: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
+    hwnd: HWND,
+    class_name: Vec<u16>,
+    user_data: *mut WndUserData,
+    thread: Option<JoinHandle<()>>,
+    hub: Option<Arc<SharedHub>>,
+}
+
+// SAFETY: Host calls `Editor` methods on its UI thread; render thread only touches `HWND` via `GetDC`.
+unsafe impl Send for Win32Editor {}
+
+impl Win32Editor {
+    /// Create a new Win32 editor attached to an optional live `SharedHub`.
+    pub fn new(hub: Option<Arc<SharedHub>>) -> Self {
+        Self {
+            width: Arc::new(AtomicU32::new(920)),
+            height: Arc::new(AtomicU32::new(520)),
+            stop: Arc::new(AtomicBool::new(false)),
+            hwnd: ptr::null_mut(),
+            class_name: Vec::new(),
+            user_data: ptr::null_mut(),
+            thread: None,
+            hub,
+        }
+    }
+}
+
+impl Drop for Win32Editor {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl Editor for Win32Editor {
+    fn size(&self) -> (u32, u32) {
+        (
+            self.width.load(Ordering::Relaxed),
+            self.height.load(Ordering::Relaxed),
+        )
+    }
+
+    fn can_resize(&self) -> bool {
+        true
+    }
+
+    fn set_size(&mut self, width: u32, height: u32) -> bool {
+        let w = width.max(480);
+        let h = height.max(320);
+        self.width.store(w, Ordering::Relaxed);
+        self.height.store(h, Ordering::Relaxed);
+        if !self.hwnd.is_null() {
+            unsafe {
+                MoveWindow(self.hwnd, 0, 0, w as c_int, h as c_int, 1);
+            }
+        }
+        true
+    }
+
+    fn open(&mut self, parent: RawWindowHandle, _context: PluginContext) {
+        let parent_hwnd = match parent {
+            RawWindowHandle::Win32(ptr) => ptr,
+            _ => return,
+        };
+        if parent_hwnd.is_null() {
+            return;
+        }
+        self.close();
+
+        let w = self.width.load(Ordering::Relaxed).max(480);
+        let h = self.height.load(Ordering::Relaxed).max(320);
+        let (ev_tx, ev_rx) = ring::<WinEvent>(256);
+
+        let h_inst = unsafe { GetModuleHandleW(ptr::null()) };
+        let cls_str = format!("InsighWin32_{:x}\0", self as *const Self as usize);
+        let cls_w: Vec<u16> = cls_str.encode_utf16().collect();
+
+        let wc = WNDCLASSEXW {
+            cb_size: size_of::<WNDCLASSEXW>() as UINT,
+            style: CS_OWNDC,
+            lpfn_wnd_proc: Some(wnd_proc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: h_inst,
+            h_icon: ptr::null_mut(),
+            h_cursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
+            hbr_background: ptr::null_mut(),
+            lpsz_menu_name: ptr::null(),
+            lpsz_class_name: cls_w.as_ptr(),
+            h_icon_sm: ptr::null_mut(),
+        };
+        unsafe { RegisterClassExW(&wc) };
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                cls_w.as_ptr(),
+                cls_w.as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                0,
+                0,
+                w as c_int,
+                h as c_int,
+                parent_hwnd,
+                ptr::null_mut(),
+                h_inst,
+                ptr::null_mut(),
+            )
+        };
+        if hwnd.is_null() {
+            unsafe { UnregisterClassW(cls_w.as_ptr(), h_inst) };
+            return;
+        }
+
+        let ud = Box::into_raw(Box::new(WndUserData { tx: ev_tx }));
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ud as isize) };
+
+        self.hwnd = hwnd;
+        self.class_name = cls_w;
+        self.user_data = ud;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+        let width_t = Arc::clone(&self.width);
+        let height_t = Arc::clone(&self.height);
+        let hub = self.hub.clone();
+        let hwnd_raw = hwnd as usize;
+
+        self.stop = stop;
+        self.thread = thread::Builder::new()
+            .name("insigh-win32-gl".into())
+            .spawn(move || {
+                run_win32_loop(hwnd_raw as HWND, width_t, height_t, stop_t, ev_rx, hub);
+            })
+            .ok();
+    }
+
+    fn idle(&mut self) {}
+
+    fn close(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+        if !self.hwnd.is_null() {
+            unsafe {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                DestroyWindow(self.hwnd);
+            }
+            self.hwnd = ptr::null_mut();
+        }
+        if !self.user_data.is_null() {
+            unsafe { drop(Box::from_raw(self.user_data)) };
+            self.user_data = ptr::null_mut();
+        }
+        if !self.class_name.is_empty() {
+            let h_inst = unsafe { GetModuleHandleW(ptr::null()) };
+            unsafe { UnregisterClassW(self.class_name.as_ptr(), h_inst) };
+            self.class_name.clear();
+        }
+    }
+}
+
+enum WinRenderer {
+    Gl {
+        backend: GlBackend,
+        hglrc: HGLRC,
+    },
+    Gdi {
+        backend: SoftwareBackend,
+        bgra_buf: Vec<u8>,
+    },
+}
+
+unsafe fn try_init_wgl(hdc: HDC, w: u32, h: u32, gpu: &Gpu) -> Option<WinRenderer> {
+    let pfd = PIXELFORMATDESCRIPTOR {
+        n_size: size_of::<PIXELFORMATDESCRIPTOR>() as WORD,
+        n_version: 1,
+        dw_flags: PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
+        i_pixel_type: PFD_TYPE_RGBA,
+        c_color_bits: 32,
+        c_red_bits: 0,
+        c_red_shift: 0,
+        c_green_bits: 0,
+        c_green_shift: 0,
+        c_blue_bits: 0,
+        c_blue_shift: 0,
+        c_alpha_bits: 8,
+        c_alpha_shift: 0,
+        c_accum_bits: 0,
+        c_accum_red_bits: 0,
+        c_accum_green_bits: 0,
+        c_accum_blue_bits: 0,
+        c_accum_alpha_bits: 0,
+        c_depth_bits: 24,
+        c_stencil_bits: 0,
+        c_aux_buffers: 0,
+        i_layer_type: PFD_MAIN_PLANE,
+        b_reserved: 0,
+        dw_layer_mask: 0,
+        dw_visible_mask: 0,
+        dw_damage_mask: 0,
+    };
+
+    let fmt = unsafe { ChoosePixelFormat(hdc, &pfd) };
+    if fmt == 0 || unsafe { SetPixelFormat(hdc, fmt, &pfd) } == 0 {
+        return None;
+    }
+
+    // Create bootstrap legacy context to query wglCreateContextAttribsARB
+    let legacy = unsafe { wglCreateContext(hdc) };
+    if legacy.is_null() || unsafe { wglMakeCurrent(hdc, legacy) } == 0 {
+        if !legacy.is_null() {
+            unsafe { wglDeleteContext(legacy) };
+        }
+        return None;
+    }
+
+    let create_attribs_name = b"wglCreateContextAttribsARB\0";
+    let create_attribs_ptr = unsafe { wglGetProcAddress(create_attribs_name.as_ptr() as *const c_char) };
+    let hglrc = if !create_attribs_ptr.is_null() {
+        let create_attribs: WglCreateContextAttribsArbFn =
+            unsafe { std::mem::transmute(create_attribs_ptr) };
+        let attribs: [c_int; 7] = [
+            WGL_CONTEXT_MAJOR_VERSION_ARB,
+            3,
+            WGL_CONTEXT_MINOR_VERSION_ARB,
+            3,
+            WGL_CONTEXT_PROFILE_MASK_ARB,
+            WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
+            0,
+        ];
+        let core = unsafe { create_attribs(hdc, ptr::null_mut(), attribs.as_ptr()) };
+        if !core.is_null() && unsafe { wglMakeCurrent(hdc, core) } != 0 {
+            unsafe { wglDeleteContext(legacy) };
+            core
+        } else {
+            if !core.is_null() {
+                unsafe { wglDeleteContext(core) };
+            }
+            legacy
+        }
+    } else {
+        legacy
+    };
+
+    // Load opengl32.dll handle for GL 1.1 core functions that wglGetProcAddress returns NULL for
+    let gl32 = unsafe { LoadLibraryA(b"opengl32.dll\0".as_ptr() as *const c_char) };
+    let gl_backend = unsafe {
+        GlBackend::new(w, h, gpu, |name| {
+            let Ok(c) = CString::new(name) else {
+                return ptr::null();
+            };
+            let p = wglGetProcAddress(c.as_ptr());
+            if !p.is_null()
+                && p as usize != 1
+                && p as usize != 2
+                && p as usize != 3
+                && p as isize != -1
+            {
+                return p;
+            }
+            if !gl32.is_null() {
+                GetProcAddress(gl32, c.as_ptr())
+            } else {
+                ptr::null()
+            }
+        })
+    };
+
+    match gl_backend {
+        Some(backend) => Some(WinRenderer::Gl { backend, hglrc }),
+        None => {
+            unsafe {
+                wglMakeCurrent(ptr::null_mut(), ptr::null_mut());
+                wglDeleteContext(hglrc);
+            }
+            None
+        }
+    }
+}
+
+fn run_win32_loop(
+    hwnd: HWND,
+    shared_w: Arc<AtomicU32>,
+    shared_h: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
+    mut ev_rx: Consumer<WinEvent>,
+    hub: Option<Arc<SharedHub>>,
+) {
+    let mut w = shared_w.load(Ordering::Relaxed).max(480);
+    let mut h = shared_h.load(Ordering::Relaxed).max(320);
+
+    let hdc = unsafe { GetDC(hwnd) };
+    if hdc.is_null() {
+        return;
+    }
+
+    let mut view = AnalyzerView::new();
+    if let Some(hub) = &hub {
+        if let Ok(st) = hub.ui_state.lock() {
+            view.apply_state(*st);
+        }
+    }
+    let mut gpu = Gpu::new();
+    view.init(&mut gpu);
+
+    let mut renderer = match unsafe { try_init_wgl(hdc, w, h, &gpu) } {
+        Some(r) => r,
+        None => WinRenderer::Gdi {
+            backend: SoftwareBackend::new(w, h, &gpu),
+            bgra_buf: vec![0u8; (w * h * 4) as usize],
+        },
+    };
+
+    let mut draw = Draw::new(w as f32, h as f32);
+    let mut last_history_len = 0usize;
+    let frame_budget = Duration::from_millis(16);
+
+    while !stop.load(Ordering::Acquire) {
+        let frame_start = Instant::now();
+
+        // 1. Drain Win32 input/resize events from lock-free SPSC queue
+        while let Some(ev) = ev_rx.pop() {
+            match ev {
+                WinEvent::MouseMove(x, y) => draw.input.mouse = Vec2::new(x, y),
+                WinEvent::Button { btn, down, x, y } => {
+                    draw.input.mouse = Vec2::new(x, y);
+                    match btn {
+                        1 => {
+                            if down {
+                                draw.input.left_down = true;
+                                draw.input.left_pressed = true;
+                            } else {
+                                draw.input.left_down = false;
+                                draw.input.left_released = true;
+                            }
+                        }
+                        2 => draw.input.middle_down = down,
+                        3 => draw.input.right_down = down,
+                        _ => {}
+                    }
+                }
+                WinEvent::Wheel(delta) => draw.input.wheel += delta,
+                WinEvent::Resize(nw, nh) => {
+                    let nw = nw.max(480);
+                    let nh = nh.max(320);
+                    if nw != w || nh != h {
+                        w = nw;
+                        h = nh;
+                        shared_w.store(w, Ordering::Relaxed);
+                        shared_h.store(h, Ordering::Relaxed);
+                        match &mut renderer {
+                            WinRenderer::Gl { backend, .. } => backend.resize(w, h),
+                            WinRenderer::Gdi { backend, bgra_buf } => {
+                                backend.resize(w, h);
+                                bgra_buf.resize((w * h * 4) as usize, 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Pull live analysis data from SharedHub
+        if let Some(hub) = &hub {
+            if let Ok(mut rx) = hub.snapshot_rx.try_lock() {
+                if rx.update() {
+                    view.update_snapshot(*rx.output());
+                }
+            }
+            if let Ok(mut rx) = hub.spectrum_rx.try_lock() {
+                if rx.update() {
+                    let s = rx.output();
+                    if view.spectrum.bins.len() != s.bins.len() {
+                        view.spectrum.bins.resize(s.bins.len(), 0.0);
+                        view.spectrum.hold.resize(s.hold.len(), 0.0);
+                    }
+                    view.spectrum.bins.copy_from_slice(&s.bins);
+                    view.spectrum.hold.copy_from_slice(&s.hold);
+                    view.spectrum.sample_rate = s.sample_rate;
+                    view.spectrum.min_freq = s.min_freq;
+                    view.spectrum.max_freq = s.max_freq;
+                    view.spectrum.seq = s.seq;
+                }
+            }
+            if let Ok(mut rx) = hub.row_rx.try_lock() {
+                let mut count = 0;
+                while count < 16 {
+                    if let Some(row) = rx.pop() {
+                        view.pending_rows.push(row);
+                        count += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if let Ok(mut rx) = hub.vec_rx.try_lock() {
+                if rx.update() {
+                    let pts = rx.output();
+                    view.vectorscope.clear();
+                    view.vectorscope.extend_from_slice(pts);
+                }
+            }
+            view.dropped_samples = hub.dropped_samples.load(Ordering::Relaxed);
+
+            if view.loudness_history.is_empty() && last_history_len > 0 {
+                if let Ok(mut tx) = hub.cmd_tx.try_lock() {
+                    let _ = tx.push(WorkerCmd::ResetIntegrated);
+                }
+            }
+            if let Some(scale) = view.pending_freq_scale.take() {
+                if let Ok(mut tx) = hub.cmd_tx.try_lock() {
+                    let _ = tx.push(WorkerCmd::SetFreqScale(scale));
+                }
+            }
+            if let Some(rate) = view.pending_decay_rate.take() {
+                if let Ok(mut tx) = hub.cmd_tx.try_lock() {
+                    let _ = tx.push(WorkerCmd::SetDecayRate(rate));
+                }
+            }
+            if let Some((sz, win)) = view.pending_fft_config.take() {
+                if let Ok(mut tx) = hub.cmd_tx.try_lock() {
+                    let _ = tx.push(WorkerCmd::SetFftConfig(sz, win));
+                }
+            }
+            if let Some(mode) = view.pending_analysis_mode.take() {
+                if let Ok(mut tx) = hub.cmd_tx.try_lock() {
+                    let _ = tx.push(WorkerCmd::SetAnalysisMode(mode));
+                }
+            }
+            if let Some(tmode) = view.pending_transform_mode.take() {
+                if let Ok(mut tx) = hub.cmd_tx.try_lock() {
+                    let _ = tx.push(WorkerCmd::SetTransformMode(tmode));
+                }
+            }
+            last_history_len = view.loudness_history.len();
+        }
+
+        // 3. Render frame on GPU (OpenGL 3.3 Core WGL) or GDI fallback
+        draw.begin_frame(w as f32, h as f32);
+        view.frame(&mut draw);
+        draw.input.end_frame();
+        if let Some(hub) = &hub {
+            if let Ok(mut slot) = hub.ui_state.try_lock() {
+                *slot = view.export_state();
+            }
+        }
+
+        match &mut renderer {
+            WinRenderer::Gl { backend, .. } => {
+                backend.render(&draw);
+                unsafe { SwapBuffers(hdc) };
+            }
+            WinRenderer::Gdi { backend, bgra_buf } => {
+                backend.render(&draw);
+                let needed = (w * h * 4) as usize;
+                if backend.pixels.len() >= needed && bgra_buf.len() >= needed {
+                    for (src, dst) in backend.pixels[..needed]
+                        .chunks_exact(4)
+                        .zip(bgra_buf[..needed].chunks_exact_mut(4))
+                    {
+                        dst[0] = src[2];
+                        dst[1] = src[1];
+                        dst[2] = src[0];
+                        dst[3] = 255;
+                    }
+                    let bmi = BITMAPINFO {
+                        bmi_header: BITMAPINFOHEADER {
+                            bi_size: size_of::<BITMAPINFOHEADER>() as DWORD,
+                            bi_width: w as LONG,
+                            bi_height: -(h as LONG), // top-down DIB
+                            bi_planes: 1,
+                            bi_bit_count: 32,
+                            bi_compression: BI_RGB,
+                            bi_size_image: 0,
+                            bi_x_pels_per_meter: 0,
+                            bi_y_pels_per_meter: 0,
+                            bi_clr_used: 0,
+                            bi_clr_important: 0,
+                        },
+                        bmi_colors: [0],
+                    };
+                    unsafe {
+                        StretchDIBits(
+                            hdc,
+                            0,
+                            0,
+                            w as c_int,
+                            h as c_int,
+                            0,
+                            0,
+                            w as c_int,
+                            h as c_int,
+                            bgra_buf.as_ptr() as *const c_void,
+                            &bmi,
+                            DIB_RGB_COLORS,
+                            SRCCOPY,
+                        );
+                    }
+                }
+            }
+        }
+
+        let elapsed = frame_start.elapsed();
+        if elapsed < frame_budget {
+            thread::sleep(frame_budget - elapsed);
+        }
+    }
+
+    // Clean GPU shutdown
+    if let WinRenderer::Gl { backend, hglrc } = renderer {
+        drop(backend);
+        unsafe {
+            wglMakeCurrent(ptr::null_mut(), ptr::null_mut());
+            wglDeleteContext(hglrc);
+        }
+    }
+    unsafe { ReleaseDC(hwnd, hdc) };
+}
