@@ -740,6 +740,10 @@ fn run_win32_loop(
 
     let mut draw = Draw::new(w as f32, h as f32);
     let mut last_history_len = 0usize;
+    let mut last_take_epoch = hub
+        .as_ref()
+        .map(|h| h.take_epoch.load(Ordering::Acquire))
+        .unwrap_or(0);
     let frame_budget = Duration::from_millis(16);
 
     while !stop.load(Ordering::Acquire) {
@@ -835,6 +839,13 @@ fn run_win32_loop(
 
         // 2. Pull live analysis data from SharedHub
         if let Some(hub) = &hub {
+            let epoch = hub.take_epoch.load(Ordering::Acquire);
+            if epoch != last_take_epoch {
+                last_take_epoch = epoch;
+                view.clear_history();
+                view.story_view.reset_live();
+                last_history_len = 0;
+            }
             if let Ok(mut rx) = hub.snapshot_rx.try_lock() {
                 if rx.update() {
                     view.update_snapshot(*rx.output());

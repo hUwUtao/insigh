@@ -479,8 +479,9 @@ pub fn run_all_rules(
                     t1: dur,
                     value: i_lufs,
                     msg: format!(
-                        "{}: I={i_lufs:+.1} LUFS (TARGET {target_i:+.1} +/-{tol:.1} LU)",
-                        deliv.label()
+                        "{}: I {i_lufs:+.1} -> TRIM {:+.1} DB (TGT {target_i:+.0})",
+                        deliv.label(),
+                        norm_gain
                     ),
                 });
             } else {
@@ -490,17 +491,17 @@ pub fn run_all_rules(
                     t0: 0.0,
                     t1: dur,
                     value: i_lufs,
-                    msg: format!("{}: I={i_lufs:+.1} LUFS ON TARGET", deliv.label()),
+                    msg: format!("{}: I {i_lufs:+.1} OK", deliv.label()),
                 });
             }
         } else {
             let action = if norm_gain < -0.2 {
-                format!("TURN DOWN {norm_gain:+.1} DB")
+                format!("NORM {norm_gain:+.1} DB")
             } else if norm_gain > 0.2 {
                 if deliv.turns_up_quiet() {
-                    format!("TURN UP {norm_gain:+.1} DB")
+                    format!("NORM {norm_gain:+.1} DB")
                 } else {
-                    format!("{norm_gain:+.1} LU BELOW (NO BOOST)")
+                    format!("{norm_gain:+.1} LU UNDER (NO BOOST)")
                 }
             } else {
                 "ON TARGET".to_owned()
@@ -511,7 +512,7 @@ pub fn run_all_rules(
                 t0: 0.0,
                 t1: dur,
                 value: norm_gain,
-                msg: format!("{}: I={i_lufs:+.1} LUFS -> {action}", deliv.label()),
+                msg: format!("{}: I {i_lufs:+.1} -> {action}", deliv.label()),
             });
         }
     }
@@ -536,10 +537,8 @@ pub fn run_all_rules(
             t1,
             value: summary.max_true_peak_db,
             msg: format!(
-                "TRUE PEAK {:+.1} DBTP EXCEEDS {:+.1} DBTP ({} SPANS)",
-                summary.max_true_peak_db,
-                tp_ceil,
-                spans.len().max(1)
+                "TP {:+.1} > {:+.1} -> LOWER LIMITER CEIL",
+                summary.max_true_peak_db, tp_ceil
             ),
         });
     }
@@ -561,7 +560,7 @@ pub fn run_all_rules(
                 t1: *t1,
                 value: summary.total_clips as f32,
                 msg: format!(
-                    "DIGITAL FLAT-TOP CLIPPING ({} EVENTS)",
+                    "FLAT CLIP ({}X) -> REDUCE GAIN / LIMIT",
                     summary.total_clips
                 ),
             });
@@ -581,8 +580,7 @@ pub fn run_all_rules(
                 t1: dur,
                 value: shortfall,
                 msg: format!(
-                    "{} UP-NORM CAPPED BY PEAK: -{shortfall:.1} DB QUIETER THAN TARGET",
-                    deliv.label()
+                    "PEAK CAPS BOOST (-{shortfall:.1} DB) -> TAME PEAKS"
                 ),
             });
         }
@@ -628,8 +626,7 @@ pub fn run_all_rules(
                     t1,
                     value: min_psr,
                     msg: format!(
-                        "OVER-LIMITED: PSR < 6 DB FOR {:.0}% OF LOUD TIME (MIN {min_psr:.1})",
-                        frac6 * 100.0
+                        "PSR {min_psr:.1} DB (<6) -> EASE LIMITER DRIVE"
                     ),
                 });
             } else if frac8 > 0.20 {
@@ -648,8 +645,7 @@ pub fn run_all_rules(
                     t1,
                     value: min_psr,
                     msg: format!(
-                        "HEAVILY LIMITED: PSR < 8 DB FOR {:.0}% OF LOUD TIME (MIN {min_psr:.1})",
-                        frac8 * 100.0
+                        "PSR {min_psr:.1} DB (<8) -> CHECK PUNCH / LIMIT"
                     ),
                 });
             }
@@ -668,8 +664,8 @@ pub fn run_all_rules(
                 t1: dur,
                 value: summary.dr_score,
                 msg: format!(
-                    "LOW DYNAMICS: PLR {:.1} DB, DR{:.0} (SQUASHED TRANSIENTS)",
-                    summary.plr_db, summary.dr_score
+                    "DR{:.0} / PLR {:.1} -> REDUCE BUS COMP",
+                    summary.dr_score, summary.plr_db
                 ),
             });
         }
@@ -702,7 +698,7 @@ pub fn run_all_rules(
                 t1: dur,
                 value: summary.lra_lu,
                 msg: format!(
-                    "WIDE MACRO RANGE: LRA {:.1} LU (SPREAD {:.1} LU)",
+                    "LRA {:.1} LU (SPREAD {:.1}) -> CHECK QUIET PARTS",
                     summary.lra_lu, sec_spread
                 ),
             });
@@ -713,7 +709,7 @@ pub fn run_all_rules(
                 t0: 0.0,
                 t1: dur,
                 value: summary.lra_lu,
-                msg: format!("FLAT ARRANGEMENT: LRA {:.1} LU", summary.lra_lu),
+                msg: format!("LRA {:.1} LU -> EVEN / FLAT ARC", summary.lra_lu),
             });
         }
     }
@@ -735,7 +731,7 @@ pub fn run_all_rules(
                     t1: dur,
                     value: frac * 100.0,
                     msg: format!(
-                        "BRICKWALL CEILING: {:.0}% OF ACTIVE TIME WITHIN 0.5 DB OF MAX PEAK",
+                        "CEIL HIT {:.0}% -> BACK OFF BRICKWALL",
                         frac * 100.0
                     ),
                 });
@@ -747,7 +743,7 @@ pub fn run_all_rules(
                     t1: dur,
                     value: frac * 100.0,
                     msg: format!(
-                        "HEAVY CEILING HIT: {:.0}% OF ACTIVE TIME WITHIN 0.5 DB OF MAX PEAK",
+                        "CEIL HIT {:.0}% -> CHECK LIMITER GR",
                         frac * 100.0
                     ),
                 });
@@ -755,7 +751,7 @@ pub fn run_all_rules(
         }
     }
 
-    // 9. TONE.BALANCE (6 macro bands vs reference profile)
+    // 9. TONE.BALANCE (6 macro bands vs reference profile — advisory only, artistic choice respected)
     let warn_tol = profile.reference.warn_tol_db();
     let fail_tol = profile.reference.fail_tol_db();
     let mut worst_band = None;
@@ -775,20 +771,14 @@ pub fn run_all_rules(
         } else {
             Severity::Warn
         };
-        let dir = if dev > 0.0 { "EXCESS" } else { "LACKING" };
+        let hint = if dev > 0.0 { "TRIM" } else { "CHECK" };
         findings.push(Finding {
             rule: RuleId::ToneBalance,
             severity: sev,
             t0: 0.0,
             t1: dur,
             value: dev,
-            msg: format!(
-                "TONAL {}: {} {:+.1} DB VS {}",
-                dir,
-                MACRO_LABELS[b],
-                dev,
-                profile.reference.label()
-            ),
+            msg: format!("{} {:+.1} DB -> {hint} EQ BAND", MACRO_LABELS[b], dev),
         });
     }
 
@@ -805,14 +795,14 @@ pub fn run_all_rules(
                 t1: dur,
                 value: summary.tilt_db_per_oct,
                 msg: format!(
-                    "SPECTRAL TILT {desc}: {:.1} DB/OCT (TARGET {target_tilt:.1})",
+                    "TILT {:.1} DB/OCT ({desc}) -> CHECK TILT EQ",
                     summary.tilt_db_per_oct
                 ),
             });
         }
     }
 
-    // 11. TONE.RESONANCE (1/3-octave peak > 5 dB above local +/-1 octave median, persistent >50%)
+    // 11. TONE.RESONANCE
     let active_slots = slots.iter().filter(|s| !s.is_silent).count();
     if active_slots >= 10 {
         let mut best_res: Option<(usize, f32)> = None;
@@ -836,7 +826,6 @@ pub fn run_all_rules(
             let med = 0.5 * (neigh[2] + neigh[3]);
             let excess = v - med;
             if excess > 5.0 {
-                // Verify persistence across >50% of active slots
                 let persist = slots
                     .iter()
                     .filter(|s| {
@@ -866,7 +855,7 @@ pub fn run_all_rules(
                 t1: dur,
                 value: f,
                 msg: format!(
-                    "RESONANCE AT {:.0} HZ ({}) +{excess:.1} DB ABOVE NEIGHBORS",
+                    "PEAK {:.0} HZ ({}) +{excess:.1} DB -> CHECK NOTCH",
                     f,
                     freq_to_note_short(f)
                 ),
@@ -895,17 +884,14 @@ pub fn run_all_rules(
                     t0: 0.0,
                     t1: dur,
                     value: ratio_db,
-                    msg: format!(
-                        "SUBSONIC RUMBLE (<30 HZ IS +{ratio_db:.1} DB VS 30-60 HZ)"
-                    ),
+                    msg: format!("SUB <30 HZ +{ratio_db:.1} DB -> HPF 25-30 HZ"),
                 });
             }
         }
     }
 
-    // 13. TONE.BANDLIMIT (sharp >30 dB cutoff in 15..19.5 kHz, or ultrasonic >20 kHz at hi-res)
+    // 13. TONE.BANDLIMIT
     {
-        // Check 1/3-octave indices 27 (10k), 28 (12.5k), 29 (16k), 30 (20k)
         let b12 = summary.ltas_third_db[28];
         let b16 = summary.ltas_third_db[29];
         let b20 = summary.ltas_third_db[30];
@@ -916,7 +902,7 @@ pub fn run_all_rules(
                 t0: 0.0,
                 t1: dur,
                 value: 16_000.0,
-                msg: "SHARP CUTOFF NEAR 16 KHZ (LOSSY SOURCE?)".to_owned(),
+                msg: "CUTOFF ~16 KHZ -> CHECK LOSSY SOURCE".to_owned(),
             });
         } else if b16.is_finite() && b16 > -65.0 && (!b20.is_finite() || b16 - b20 > 30.0) {
             findings.push(Finding {
@@ -925,7 +911,7 @@ pub fn run_all_rules(
                 t0: 0.0,
                 t1: dur,
                 value: 19_000.0,
-                msg: "SHARP CUTOFF NEAR 19 KHZ (LOSSY SOURCE?)".to_owned(),
+                msg: "CUTOFF ~19 KHZ -> CHECK LOSSY SOURCE".to_owned(),
             });
         }
 
@@ -943,13 +929,13 @@ pub fn run_all_rules(
                     t0: 0.0,
                     t1: dur,
                     value: u_max,
-                    msg: format!("ULTRASONIC CONTENT >20 KHZ ({u_max:+.1} DBFS)"),
+                    msg: format!("ULTRA >20K {u_max:+.1} DB -> CHECK ALIASING"),
                 });
             }
         }
     }
 
-    // 14. STEREO.MONO (corr < 0 for >1% of time, or mono fold loss > 3 LU)
+    // 14. STEREO.MONO
     if summary.channels >= 2 && active_slots >= 5 {
         let neg_cnt = slots
             .iter()
@@ -972,7 +958,7 @@ pub fn run_all_rules(
                 t1,
                 value: neg_frac * 100.0,
                 msg: format!(
-                    "OUT-OF-PHASE STEREO: CORR < 0 FOR {:.1}% OF ACTIVE TIME",
+                    "PHASE <0 ({:.1}%) -> CHECK POLARITY / WIDENER",
                     neg_frac * 100.0
                 ),
             });
@@ -989,13 +975,13 @@ pub fn run_all_rules(
                     t0: 0.0,
                     t1: dur,
                     value: max_loss,
-                    msg: format!("MONO FOLD LOSES UP TO {max_loss:.1} LU"),
+                    msg: format!("MONO DROP -{max_loss:.1} LU -> CHECK SIDE LEVEL"),
                 });
             }
         }
     }
 
-    // 15. STEREO.LOWEND (< 150 Hz corr < 0.5 or side > -12 dB vs mid)
+    // 15. STEREO.LOWEND
     if summary.channels >= 2 && active_slots >= 5 {
         let corr_thresh = if deliv == DeliveryProfile::Vinyl {
             0.7
@@ -1031,20 +1017,16 @@ pub fn run_all_rules(
                 t1,
                 value: summary.mean_corr_low,
                 msg: format!(
-                    "WIDE/PHASEY BASS <150 HZ (MEAN CORR {:+.2})",
+                    "LOW CORR {:+.2} -> MONO BASS <150 HZ",
                     summary.mean_corr_low
                 ),
             });
         }
     }
 
-    // 16. STEREO.BALANCE (long-term L/R loudness diff > 1 dB warn, > 2 dB fail)
+    // 16. STEREO.BALANCE
     if summary.channels >= 2 && summary.mean_balance_db.abs() > 1.0 {
-        let side = if summary.mean_balance_db > 0.0 {
-            "RIGHT"
-        } else {
-            "LEFT"
-        };
+        let side = if summary.mean_balance_db > 0.0 { "R" } else { "L" };
         let sev = if summary.mean_balance_db.abs() > 2.0 {
             Severity::Fail
         } else {
@@ -1057,13 +1039,13 @@ pub fn run_all_rules(
             t1: dur,
             value: summary.mean_balance_db,
             msg: format!(
-                "L/R BALANCE OFFSET: {:+.1} DB TOWARD {side}",
+                "BAL {:+.1} DB {side} -> CHECK PAN / BUS",
                 summary.mean_balance_db
             ),
         });
     }
 
-    // 17. INTEG.DC (warn > -60 dBFS, fail > -40 dBFS)
+    // 17. INTEG.DC
     if summary.worst_dc_db.is_finite() && summary.worst_dc_db > -60.0 {
         let sev = if summary.worst_dc_db > -40.0 {
             Severity::Fail
@@ -1076,11 +1058,11 @@ pub fn run_all_rules(
             t0: 0.0,
             t1: dur,
             value: summary.worst_dc_db,
-            msg: format!("DC OFFSET DETECTED ({:+.1} DBFS)", summary.worst_dc_db),
+            msg: format!("DC {:+.1} DB -> ENGAGE HPF 20 HZ", summary.worst_dc_db),
         });
     }
 
-    // 18. INTEG.BITS (16-bit padded in 24-bit/float stream)
+    // 18. INTEG.BITS
     if summary.effective_bits > 0 && summary.effective_bits <= 16 && active_slots >= 5 {
         findings.push(Finding {
             rule: RuleId::IntegBits,
@@ -1089,7 +1071,7 @@ pub fn run_all_rules(
             t1: dur,
             value: summary.effective_bits as f32,
             msg: format!(
-                "EFFECTIVE BIT DEPTH ~{}-BIT (PADDED OR TRUNCATED)",
+                "{}-BIT ACTIVE -> CHECK DITHER / EXPORT",
                 summary.effective_bits
             ),
         });
@@ -1112,14 +1094,14 @@ pub fn run_all_rules(
                 t1: *t1,
                 value: summary.total_clicks as f32,
                 msg: format!(
-                    "DISCONTINUITY CLICKS DETECTED ({} EVENTS)",
+                    "CLICK ({}X) -> CHECK EDIT / FADE",
                     summary.total_clicks
                 ),
             });
         }
     }
 
-    // 20. INTEG.EDGES (mid-program digital-zero dropouts > 20 ms, or abrupt ending)
+    // 20. INTEG.EDGES
     if let (Some(first_a), Some(last_a)) = (
         slots.iter().position(|s| !s.is_silent),
         slots.iter().rposition(|s| !s.is_silent),
@@ -1141,13 +1123,12 @@ pub fn run_all_rules(
                     t1,
                     value: dropouts.len() as f32,
                     msg: format!(
-                        "MID-PROGRAM DIGITAL DROPOUT (>20 MS ZERO, {} SLOTS)",
+                        "DROPOUT >20 MS ({}X) -> CHECK BUFFER / EDIT",
                         dropouts.len()
                     ),
                 });
             }
         }
-        // Abrupt ending: last active slot is followed by silence and ends louder than -24 dBFS
         if last_a + 2 < slots.len() && slots[last_a].rms_db > -24.0 {
             findings.push(Finding {
                 rule: RuleId::IntegEdges,
@@ -1156,7 +1137,7 @@ pub fn run_all_rules(
                 t1: (last_a + 1) as f32 * 0.1,
                 value: slots[last_a].rms_db,
                 msg: format!(
-                    "ABRUPT ENDING ({:+.1} DBFS BEFORE SILENCE)",
+                    "HARD CUT ({:+.1} DB) -> ADD FADE OUT",
                     slots[last_a].rms_db
                 ),
             });

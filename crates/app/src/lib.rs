@@ -236,8 +236,10 @@ pub struct SharedHub {
     pub story: Arc<std::sync::Mutex<StoryStore>>,
     /// Lock-free signal from audio thread when host channel count changes (0 = unchanged).
     pub requested_channels: Arc<AtomicUsize>,
-    /// Lock-free signal from audio thread on transport stop -> play transition to reset LUFS-I & take.
+    /// Lock-free signal from audio thread on transport stop -> play transition to reset playback stream.
     pub reset_requested: Arc<AtomicBool>,
+    /// Monotonic epoch incremented on every playback-start reset so UI clears sparkline/buffers immediately.
+    pub take_epoch: Arc<AtomicU64>,
     /// Audio-thread ring drop counter.
     pub dropped_samples: AtomicU64,
 }
@@ -309,8 +311,9 @@ impl Insigh {
                 let mut wave_batch = Vec::<WavePeak>::with_capacity(320);
 
                 while !stop.load(Ordering::Acquire) {
-                    // Check lock-free transport stop -> play reset signal
+                    // Check lock-free transport stop -> play reset signal: flush stale ring & reset playback stream
                     if reset_requested.swap(false, Ordering::AcqRel) {
+                        while audio_rx.pop_slice(&mut chunk) > 0 {}
                         analyzer.reset_integrated();
                         if let Ok(mut st) = story.lock() {
                             st.reset(cur_sr, cur_ch);
@@ -523,6 +526,7 @@ impl Default for Insigh {
                 story: Arc::new(std::sync::Mutex::new(StoryStore::new())),
                 requested_channels: Arc::new(AtomicUsize::new(0)),
                 reset_requested: Arc::new(AtomicBool::new(false)),
+                take_epoch: Arc::new(AtomicU64::new(0)),
                 dropped_samples: AtomicU64::new(0),
             }),
         }
@@ -582,6 +586,7 @@ impl PluginLogic for Insigh {
         let story = Arc::new(std::sync::Mutex::new(StoryStore::new()));
         let requested_channels = Arc::new(AtomicUsize::new(0));
         let reset_requested = Arc::new(AtomicBool::new(false));
+        let take_epoch = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let worker = Self::spawn_worker(
             48_000.0,
@@ -609,6 +614,7 @@ impl PluginLogic for Insigh {
             story,
             requested_channels,
             reset_requested,
+            take_epoch,
             dropped_samples: AtomicU64::new(0),
         });
         register_hub(params as *const InsighParams as usize, Arc::clone(&hub));
@@ -740,10 +746,11 @@ impl PluginLogic for Insigh {
                 .reprepare(state.sample_rate, num_ch, state.layout);
         }
 
-        // Reset integrated loudness & story take on transport stop -> play transition (lock-free).
+        // Reset entire playback stream buffer & LUFS-I on transport stop -> play transition (lock-free).
         let is_playing = context.transport.playing;
         if is_playing && !state.was_playing {
             state.hub.reset_requested.store(true, Ordering::Release);
+            state.hub.take_epoch.fetch_add(1, Ordering::Release);
             state.offline_analyzer.reset_integrated();
         }
         state.was_playing = is_playing;

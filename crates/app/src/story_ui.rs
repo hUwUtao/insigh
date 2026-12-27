@@ -103,7 +103,19 @@ impl StoryViewState {
         }
     }
 
-    /// Synchronize from [`StoryStore`] only when its `version` has advanced.
+    /// Clear cached live playback buffers immediately (called on transport Play start).
+    pub fn reset_live(&mut self) {
+        self.slots.clear();
+        self.waves.clear();
+        self.report = LintReport {
+            profile: self.profile,
+            ..LintReport::default()
+        };
+        self.pan_offset_s = 0.0;
+        self.highlight_span = None;
+        self.list_scroll = 0;
+        self.version = u64::MAX;
+    }
     pub fn sync_from(&mut self, store: &StoryStore) {
         if self.version == store.version {
             return;
@@ -313,35 +325,71 @@ impl StoryViewState {
         }
         d.draw_line_ex(Vec2::new(r_sec.x, r_sec.y + r_sec.h), Vec2::new(r_sec.x + r_sec.w, r_sec.y + r_sec.h), 1.0, hairline);
 
-        // --- 2. Waveform lane (10 ms min/max mirrored envelope + clip/over/click ticks) ---
+        // --- 2. Waveform lane (silky smoothed mirrored envelope + clip/over/click ticks) ---
         d.draw_rectangle_rec(r_wave, lane_bg);
         let wmid = r_wave.y + r_wave.h * 0.5;
         d.draw_line_ex(Vec2::new(r_wave.x, wmid), Vec2::new(r_wave.x + r_wave.w, wmid), 1.0, Color::rgb(24, 28, 36));
         let wave_start = ((t_start.max(0.0) * 100.0).floor() as usize).min(self.waves.len());
         let wave_end = ((t_end.max(0.0) * 100.0).ceil() as usize).min(self.waves.len());
         let visible_waves = wave_end.saturating_sub(wave_start);
-        if visible_waves > 0 {
+        if visible_waves >= 2 {
             let x_left = time_to_x(wave_start as f32 * 0.01);
             let x_right = time_to_x(wave_end as f32 * 0.01);
             let span_px = (x_right - x_left).max(1.0);
-            let cols = (span_px as usize).clamp(1, 600);
+            let cols = (span_px as usize / 2).clamp(2, 320);
             let half_h = r_wave.h * 0.46;
+
+            let mut hi_env = vec![0.0f32; cols];
+            let mut lo_env = vec![0.0f32; cols];
             for c in 0..cols {
                 let i0 = wave_start + (c * visible_waves) / cols;
                 let i1 = (wave_start + ((c + 1) * visible_waves) / cols).max(i0 + 1).min(wave_end);
                 let mut hi = 0.0f32;
                 let mut lo = 0.0f32;
                 for wp in &self.waves[i0..i1] {
-                    let p_hi = wp.max[0].max(wp.max[1]).clamp(-1.0, 1.0);
-                    let p_lo = wp.min[0].min(wp.min[1]).clamp(-1.0, 1.0);
+                    let p_hi = wp.max[0].max(wp.max[1]).clamp(0.0, 1.0);
+                    let p_lo = (-wp.min[0].min(wp.min[1])).clamp(0.0, 1.0);
                     if p_hi > hi { hi = p_hi; }
-                    if p_lo < lo { lo = p_lo; }
+                    if p_lo > lo { lo = p_lo; }
                 }
-                let x = x_left + (c as f32 / cols as f32) * span_px;
-                let y0 = wmid - hi * half_h;
-                let y1 = wmid - lo * half_h;
-                d.draw_line_ex(Vec2::new(x, y0), Vec2::new(x, y1.max(y0 + 1.0)), 1.0, Color::rgba(86, 192, 232, 185));
+                hi_env[c] = hi;
+                lo_env[c] = lo;
             }
+            // Two-pass 3-tap visual smoothing so envelope glides like a fluid ribbon
+            let mut tmp = vec![0.0f32; cols];
+            for _ in 0..2 {
+                if cols >= 3 {
+                    tmp[0] = hi_env[0];
+                    tmp[cols - 1] = hi_env[cols - 1];
+                    for c in 1..(cols - 1) {
+                        tmp[c] = 0.22 * hi_env[c - 1] + 0.56 * hi_env[c] + 0.22 * hi_env[c + 1];
+                    }
+                    hi_env.copy_from_slice(&tmp);
+
+                    tmp[0] = lo_env[0];
+                    tmp[cols - 1] = lo_env[cols - 1];
+                    for c in 1..(cols - 1) {
+                        tmp[c] = 0.22 * lo_env[c - 1] + 0.56 * lo_env[c] + 0.22 * lo_env[c + 1];
+                    }
+                    lo_env.copy_from_slice(&tmp);
+                }
+            }
+
+            self.pts_a.clear();
+            self.pts_b.clear();
+            let denom = (cols - 1).max(1) as f32;
+            for c in 0..cols {
+                let x = x_left + (c as f32 / denom) * span_px;
+                self.pts_a.push(Vec2::new(x, wmid - hi_env[c] * half_h));
+                self.pts_b.push(Vec2::new(x, wmid + lo_env[c] * half_h));
+            }
+            let fill_hi = Color::rgba(68, 196, 236, 115);
+            let fill_mid = Color::rgba(40, 118, 162, 34);
+            let edge_col = Color::rgba(110, 218, 248, 215);
+            d.draw_filled_curve(&self.pts_a, wmid, fill_hi, fill_mid);
+            d.draw_filled_curve(&self.pts_b, wmid, fill_hi, fill_mid);
+            d.draw_line_strip(&self.pts_a, 1.2, edge_col);
+            d.draw_line_strip(&self.pts_b, 1.2, edge_col);
         }
         // Event ticks on waveform: red for clips/overs, amber for clicks
         let slot_start = ((t_start.max(0.0) * 10.0).floor() as usize).min(self.slots.len());
@@ -434,58 +482,33 @@ impl StoryViewState {
         d.draw_text("PSR", r_dyn.x + 4.0, r_dyn.y + 3.0, 8.0, Color::MUTED);
         d.draw_line_ex(Vec2::new(r_dyn.x, r_dyn.y + r_dyn.h), Vec2::new(r_dyn.x + r_dyn.w, r_dyn.y + r_dyn.h), 1.0, hairline);
 
-        // --- 5. Tone ribbon (6 macro-band deviation heatmap: Air at top .. Sub at bottom) ---
+        // --- 5. Timbre / Spectral Centroid curve (artistic brightness & warmth flow, using active palette) ---
         d.draw_rectangle_rec(r_tone, lane_bg);
-        let ref_rel = self.profile.reference.macro_target_rel_db();
-        if !vis_slots.is_empty() {
-            let x_left = time_to_x(slot_start as f32 * 0.1);
-            let x_right = time_to_x(slot_end as f32 * 0.1);
-            let span_px = (x_right - x_left).max(1.0);
-            let cols = (span_px as usize / 3).clamp(1, 240);
-            let col_w = span_px / cols as f32;
-            let row_h = r_tone.h / MACRO_BANDS as f32;
-            for c in 0..cols {
-                let idx = (c * vis_slots.len()) / cols;
-                let sl = &vis_slots[idx];
-                if sl.is_silent {
-                    continue;
-                }
-                let mut mean = 0.0f32;
-                let mut fcnt = 0;
-                for b in 0..MACRO_BANDS {
-                    if sl.bands_db[b].is_finite() {
-                        mean += sl.bands_db[b];
-                        fcnt += 1;
-                    }
-                }
-                if fcnt == 0 {
-                    continue;
-                }
-                mean /= fcnt as f32;
-                let cx = x_left + c as f32 * col_w;
-                for b in 0..MACRO_BANDS {
-                    let dev = if sl.bands_db[b].is_finite() {
-                        (sl.bands_db[b] - mean) - ref_rel[b]
-                    } else {
-                        0.0
-                    };
-                    let norm = (dev / 8.0).clamp(-1.0, 1.0);
-                    let col = if norm > 0.15 {
-                        Color::rgba(235, 86, 68, (norm * 210.0) as u8)
-                    } else if norm < -0.15 {
-                        Color::rgba(62, 140, 235, (-norm * 210.0) as u8)
-                    } else {
-                        Color::rgba(46, 175, 115, 70)
-                    };
-                    let row = MACRO_BANDS - 1 - b;
-                    d.draw_rectangle_rec(
-                        Rect::new(cx, r_tone.y + row as f32 * row_h, col_w + 0.5, row_h),
-                        col,
-                    );
+        if vis_slots.len() >= 2 {
+            self.pts_a.clear();
+            let stride = (vis_slots.len() / 360).max(1);
+            for (k, sl) in vis_slots.iter().enumerate().step_by(stride) {
+                if !sl.is_silent && sl.centroid_hz > 20.0 {
+                    let t = (slot_start + k) as f32 * 0.1;
+                    let norm = ((sl.centroid_hz.ln() - 120.0_f32.ln())
+                        / (8_000.0_f32.ln() - 120.0_f32.ln()))
+                    .clamp(0.0, 1.0);
+                    let py = r_tone.y + r_tone.h * (1.0 - norm);
+                    self.pts_a.push(Vec2::new(time_to_x(t), py));
                 }
             }
+            if self.pts_a.len() >= 2 {
+                let acc = palette.accent();
+                d.draw_filled_curve(
+                    &self.pts_a,
+                    r_tone.y + r_tone.h - 1.0,
+                    Color::rgba(acc.r, acc.g, acc.b, 64),
+                    Color::rgba(12, 14, 19, 6),
+                );
+                d.draw_line_strip(&self.pts_a, 1.3, acc);
+            }
         }
-        d.draw_text("TONE", r_tone.x + 4.0, r_tone.y + 3.0, 8.0, Color::TEXT);
+        d.draw_text("TIMBRE", r_tone.x + 4.0, r_tone.y + 3.0, 8.0, Color::MUTED);
         d.draw_line_ex(Vec2::new(r_tone.x, r_tone.y + r_tone.h), Vec2::new(r_tone.x + r_tone.w, r_tone.y + r_tone.h), 1.0, hairline);
 
         // --- 6. Stereo lane (full-band + low-end <150 Hz correlation) ---
@@ -730,39 +753,68 @@ impl StoryViewState {
         d.draw_line_ex(Vec2::new(rx, y), Vec2::new(w, y), 1.0, hairline);
         y += 8.0;
 
-        // 2. Live 6-band Tonal Balance vs Reference (±9 dB scale, ±3 dB green target zone)
-        d.draw_text("TONAL BALANCE", rx + pad, y, 8.0, Color::MUTED);
+        // 2. Smooth Tonal Contour silhouette (6-band actual curve over subtle reference shadow)
+        d.draw_text(
+            &format!("CONTOUR  TILT {:.1}", sum.tilt_db_per_oct),
+            rx + pad,
+            y,
+            8.0,
+            Color::MUTED,
+        );
         y += 12.0;
         let tb_h = 84.0;
         let tb = Rect::new(rx + pad, y, rw, tb_h);
         d.draw_rectangle_rec(tb, Color::rgb(13, 15, 20));
         let mid_y = tb.y + tb.h * 0.5;
-        let zone3_h = tb.h * (3.0 / 9.0);
-        d.draw_rectangle_rec(
-            Rect::new(tb.x, mid_y - zone3_h * 0.5, tb.w, zone3_h),
-            Color::rgba(58, 210, 128, 30),
+        d.draw_line_ex(
+            Vec2::new(tb.x, mid_y),
+            Vec2::new(tb.x + tb.w, mid_y),
+            1.0,
+            Color::rgb(28, 32, 42),
         );
-        d.draw_line_ex(Vec2::new(tb.x, mid_y), Vec2::new(tb.x + tb.w, mid_y), 1.0, Color::rgb(44, 50, 62));
 
-        let gap = 4.0;
-        let bw = ((tb.w - gap * (MACRO_BANDS as f32 + 1.0)) / MACRO_BANDS as f32).max(8.0);
+        let ref_rel = self.profile.reference.macro_target_rel_db();
+        let mut ref_pts = [Vec2::default(); MACRO_BANDS];
+        let mut act_pts = [Vec2::default(); MACRO_BANDS];
+        let mut finite_sum = 0.0f32;
+        let mut finite_cnt = 0usize;
         for b in 0..MACRO_BANDS {
-            let bx = tb.x + gap + b as f32 * (bw + gap);
-            let dev = sum.bands_dev_db[b].clamp(-9.0, 9.0);
-            let dy = -(dev / 9.0) * (tb.h * 0.45);
-            let bar_col = if dev.abs() > 6.0 {
-                Color::RED
-            } else if dev.abs() > 3.0 {
-                Color::AMBER
+            if sum.ltas_macro_db[b].is_finite() {
+                finite_sum += sum.ltas_macro_db[b];
+                finite_cnt += 1;
+            }
+        }
+        let mean_db = if finite_cnt > 0 {
+            finite_sum / finite_cnt as f32
+        } else {
+            -24.0
+        };
+        let step_x = tb.w / (MACRO_BANDS as f32);
+        for b in 0..MACRO_BANDS {
+            let cx = tb.x + step_x * (b as f32 + 0.5);
+            let ry = mid_y - (ref_rel[b].clamp(-12.0, 12.0) / 14.0) * (tb.h * 0.44);
+            ref_pts[b] = Vec2::new(cx, ry);
+            let rel_act = if sum.ltas_macro_db[b].is_finite() {
+                (sum.ltas_macro_db[b] - mean_db).clamp(-12.0, 12.0)
             } else {
-                Color::CYAN
+                0.0
             };
-            let y_top = mid_y.min(mid_y + dy);
-            let bh = dy.abs().max(2.0);
-            d.draw_rectangle_rec(Rect::new(bx, y_top, bw, bh), bar_col);
+            let ay = mid_y - (rel_act / 14.0) * (tb.h * 0.44);
+            act_pts[b] = Vec2::new(cx, ay);
             let lbl = MACRO_LABELS[b];
-            let lx = bx + (bw - lbl.len() as f32 * 6.0).max(0.0) * 0.5;
-            d.draw_text(lbl, lx, tb.y + tb.h + 3.0, 8.0, Color::MUTED);
+            let lx = cx - lbl.len() as f32 * 3.0;
+            d.draw_text(lbl, lx.clamp(tb.x, tb.x + tb.w - 18.0), tb.y + tb.h + 3.0, 8.0, Color::MUTED);
+        }
+        // Subtle reference shadow curve + glowing actual tonal silhouette
+        d.draw_line_strip(&ref_pts, 1.0, Color::rgba(145, 158, 182, 110));
+        if finite_cnt > 0 {
+            d.draw_filled_curve(
+                &act_pts,
+                tb.y + tb.h - 1.0,
+                Color::rgba(56, 200, 235, 62),
+                Color::rgba(13, 15, 20, 6),
+            );
+            d.draw_line_strip(&act_pts, 1.6, Color::CYAN);
         }
         y = tb.y + tb.h + 16.0;
         d.draw_line_ex(Vec2::new(rx, y), Vec2::new(w, y), 1.0, hairline);
