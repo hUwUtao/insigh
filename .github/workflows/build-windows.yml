@@ -16,7 +16,7 @@ on:
 
 jobs:
   build-windows:
-    name: Windows x86_64 MSVC (CLAP + VST3)
+    name: Windows x86_64 MSVC (CLAP + VST3 + Inno)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,7 +26,7 @@ jobs:
         run: cargo build --release -p insigh --features clap,vst3
       - name: Check binary size budget
         run: cargo xtask size
-      - name: Package CLAP + VST3 bundles
+      - name: Stage CLAP + VST3 bundles & portable ZIP
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -41,9 +41,31 @@ jobs:
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
           "$hash  insigh-$ver-windows-x86_64.zip" | Out-File -Encoding ascii "$zip.sha256"
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ inputs.version }}"
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) {
+              $isccPath = $defaultPath
+            } else {
+              choco install innosetup -y --no-progress
+              $isccPath = $defaultPath
+            }
+          } else {
+            $isccPath = $iscc.Source
+          }
+          & $isccPath "/DMyAppVersion=$ver" "packaging\windows\insigh.iss"
+          $exe = "dist\insigh-$ver-windows-x86_64-setup.exe"
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  insigh-$ver-windows-x86_64-setup.exe" | Out-File -Encoding ascii "$exe.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: insigh-windows-x86_64
           path: |
             dist/*.zip
+            dist/*-setup.exe
             dist/*.sha256
