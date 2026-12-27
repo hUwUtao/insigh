@@ -512,13 +512,25 @@ impl SpectrumAnalyzer {
     pub fn process_mono(
         &mut self,
         mono: &[f32],
+        spectrum_out: Option<&mut SpectrumFrame>,
+        on_row: Option<&mut dyn FnMut(&SpectrogramRow)>,
+    ) {
+        self.process_mono_with_power(mono, spectrum_out, on_row, None);
+    }
+
+    /// Feed mono samples, also invoking `on_power(&mag_pow, bin_hz)` on each completed FFT hop.
+    pub fn process_mono_with_power(
+        &mut self,
+        mono: &[f32],
         mut spectrum_out: Option<&mut SpectrumFrame>,
         mut on_row: Option<&mut dyn FnMut(&SpectrogramRow)>,
+        mut on_power: Option<&mut dyn FnMut(&[f32], f32)>,
     ) {
         if self.fft.is_none() || self.input_ring.is_empty() {
             return;
         }
         let n = self.fft_size;
+        let bin_hz = (self.sample_rate as f32) / (n as f32);
         for &s in mono {
             self.input_ring[self.write_pos] = s;
             self.write_pos += 1;
@@ -529,6 +541,9 @@ impl SpectrumAnalyzer {
             if self.since_hop >= self.hop_size {
                 self.since_hop = 0;
                 self.compute_frame();
+                if let Some(cb) = on_power.as_deref_mut() {
+                    cb(&self.mag_pow, bin_hz);
+                }
                 if let Some(out) = spectrum_out.as_deref_mut() {
                     if out.bins.len() != self.display_norm.len() {
                         out.bins.resize(self.display_norm.len(), 0.0);

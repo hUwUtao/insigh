@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
+  linux:
+    needs: verify
+    uses: ./.github/workflows/build-linux.yml
+    with:
+      version: ${{ inputs.tag || github.ref_name }}
+
+  windows:
+    needs: verify
+    uses: ./.github/workflows/build-windows.yml
+    with:
+      version: ${{ inputs.tag || github.ref_name }}
+
+  publish:
+    name: Publish GitHub Release
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Combine SHA256 checksums
+        run: |
+          cat release-assets/*.sha256 > release-assets/SHA256SUMS.txt
+          rm -f release-assets/*.sha256
+          ls -lh release-assets
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Insigh $TAG" \
+              --generate-notes
+          fi

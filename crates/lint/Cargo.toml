@@ -1,0 +1,8 @@
+[package]
+name = "insigh-lint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+insigh-dsp = { path = "../dsp" }

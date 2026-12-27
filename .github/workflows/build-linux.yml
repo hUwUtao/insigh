@@ -1,0 +1,47 @@
+name: Build Linux
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: false
+        default: dev
+  workflow_dispatch:
+    inputs:
+      version:
+        type: string
+        required: false
+        default: dev
+
+jobs:
+  build-linux:
+    name: Linux x86_64 (CLAP + VST3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install X11/OpenGL dev libs
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libx11-dev libgl-dev
+      - name: Build release plugin
+        run: cargo build --release -p insigh --features clap,vst3
+      - name: Check binary size budget
+        run: cargo xtask size
+      - name: Package CLAP + VST3 bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="dist/insigh-linux-x86_64"
+          mkdir -p "$STAGE/Insigh.vst3/Contents/x86_64-linux"
+          cp target/release/libinsigh.so "$STAGE/Insigh.clap"
+          cp target/release/libinsigh.so "$STAGE/Insigh.vst3/Contents/x86_64-linux/Insigh.so"
+          cp README.md "$STAGE/README.md"
+          tar -C dist -czf "dist/insigh-${{ inputs.version }}-linux-x86_64.tar.gz" insigh-linux-x86_64
+          (cd dist && sha256sum "insigh-${{ inputs.version }}-linux-x86_64.tar.gz" > "insigh-${{ inputs.version }}-linux-x86_64.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: insigh-linux-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256

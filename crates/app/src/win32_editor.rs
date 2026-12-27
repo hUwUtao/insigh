@@ -151,6 +151,15 @@ unsafe extern "system" {
     fn GetProcAddress(h_module: HMODULE, lp_proc_name: *const c_char) -> *const c_void;
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct RECT {
+    left: LONG,
+    top: LONG,
+    right: LONG,
+    bottom: LONG,
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> ATOM;
@@ -170,6 +179,7 @@ unsafe extern "system" {
         lp_param: *mut c_void,
     ) -> HWND;
     fn DestroyWindow(h_wnd: HWND) -> BOOL;
+    fn GetClientRect(h_wnd: HWND, lp_rect: *mut RECT) -> BOOL;
     fn MoveWindow(
         h_wnd: HWND,
         x: c_int,
@@ -318,6 +328,7 @@ pub struct Win32Editor {
     width: Arc<AtomicU32>,
     height: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
+    parent_hwnd: HWND,
     hwnd: HWND,
     class_name: Vec<u16>,
     user_data: *mut WndUserData,
@@ -335,6 +346,7 @@ impl Win32Editor {
             width: Arc::new(AtomicU32::new(920)),
             height: Arc::new(AtomicU32::new(520)),
             stop: Arc::new(AtomicBool::new(false)),
+            parent_hwnd: ptr::null_mut(),
             hwnd: ptr::null_mut(),
             class_name: Vec::new(),
             user_data: ptr::null_mut(),
@@ -363,8 +375,20 @@ impl Editor for Win32Editor {
     }
 
     fn set_size(&mut self, width: u32, height: u32) -> bool {
-        let w = width.max(480);
-        let h = height.max(320);
+        let mut w = width.max(1);
+        let mut h = height.max(1);
+        // Always fill the full attached parent client rect (accounts for HiDPI scaling / host chrome).
+        if !self.parent_hwnd.is_null() {
+            let mut rc = RECT::default();
+            if unsafe { GetClientRect(self.parent_hwnd, &mut rc) } != 0 {
+                let pw = (rc.right - rc.left).max(0) as u32;
+                let ph = (rc.bottom - rc.top).max(0) as u32;
+                if pw > 0 && ph > 0 {
+                    w = pw;
+                    h = ph;
+                }
+            }
+        }
         self.width.store(w, Ordering::Relaxed);
         self.height.store(h, Ordering::Relaxed);
         if !self.hwnd.is_null() {
@@ -385,8 +409,20 @@ impl Editor for Win32Editor {
         }
         self.close();
 
-        let w = self.width.load(Ordering::Relaxed).max(480);
-        let h = self.height.load(Ordering::Relaxed).max(320);
+        // Query actual attached parent client area so we fill 100% of the host window (even when DPI-scaled).
+        let mut w = self.width.load(Ordering::Relaxed).max(480);
+        let mut h = self.height.load(Ordering::Relaxed).max(320);
+        let mut rc = RECT::default();
+        if unsafe { GetClientRect(parent_hwnd, &mut rc) } != 0 {
+            let pw = (rc.right - rc.left).max(0) as u32;
+            let ph = (rc.bottom - rc.top).max(0) as u32;
+            if pw > 0 && ph > 0 {
+                w = pw;
+                h = ph;
+                self.width.store(w, Ordering::Relaxed);
+                self.height.store(h, Ordering::Relaxed);
+            }
+        }
         let (ev_tx, ev_rx) = ring::<WinEvent>(256);
 
         let h_inst = unsafe { GetModuleHandleW(ptr::null()) };
@@ -433,6 +469,7 @@ impl Editor for Win32Editor {
         let ud = Box::into_raw(Box::new(WndUserData { tx: ev_tx }));
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ud as isize) };
 
+        self.parent_hwnd = parent_hwnd;
         self.hwnd = hwnd;
         self.class_name = cls_w;
         self.user_data = ud;
@@ -442,13 +479,22 @@ impl Editor for Win32Editor {
         let width_t = Arc::clone(&self.width);
         let height_t = Arc::clone(&self.height);
         let hub = self.hub.clone();
+        let parent_raw = parent_hwnd as usize;
         let hwnd_raw = hwnd as usize;
 
         self.stop = stop;
         self.thread = thread::Builder::new()
             .name("insigh-win32-gl".into())
             .spawn(move || {
-                run_win32_loop(hwnd_raw as HWND, width_t, height_t, stop_t, ev_rx, hub);
+                run_win32_loop(
+                    parent_raw as HWND,
+                    hwnd_raw as HWND,
+                    width_t,
+                    height_t,
+                    stop_t,
+                    ev_rx,
+                    hub,
+                );
             })
             .ok();
     }
@@ -467,6 +513,7 @@ impl Editor for Win32Editor {
             }
             self.hwnd = ptr::null_mut();
         }
+        self.parent_hwnd = ptr::null_mut();
         if !self.user_data.is_null() {
             unsafe { drop(Box::from_raw(self.user_data)) };
             self.user_data = ptr::null_mut();
@@ -614,6 +661,7 @@ unsafe fn try_init_wgl(hdc: HDC, w: u32, h: u32, gpu: &Gpu) -> Option<WinRendere
 }
 
 fn run_win32_loop(
+    parent_hwnd: HWND,
     hwnd: HWND,
     shared_w: Arc<AtomicU32>,
     shared_h: Arc<AtomicU32>,
@@ -621,8 +669,8 @@ fn run_win32_loop(
     mut ev_rx: Consumer<WinEvent>,
     hub: Option<Arc<SharedHub>>,
 ) {
-    let mut w = shared_w.load(Ordering::Relaxed).max(480);
-    let mut h = shared_h.load(Ordering::Relaxed).max(320);
+    let mut w = shared_w.load(Ordering::Relaxed).max(1);
+    let mut h = shared_h.load(Ordering::Relaxed).max(1);
 
     let hdc = unsafe { GetDC(hwnd) };
     if hdc.is_null() {
@@ -653,6 +701,31 @@ fn run_win32_loop(
     while !stop.load(Ordering::Acquire) {
         let frame_start = Instant::now();
 
+        // 0. Keep child HWND locked 1:1 to parent client rect (eliminates DPI / host-scale margins).
+        if !parent_hwnd.is_null() {
+            let mut rc = RECT::default();
+            if unsafe { GetClientRect(parent_hwnd, &mut rc) } != 0 {
+                let pw = (rc.right - rc.left).max(0) as u32;
+                let ph = (rc.bottom - rc.top).max(0) as u32;
+                if pw > 0 && ph > 0 && (pw != w || ph != h) {
+                    w = pw;
+                    h = ph;
+                    shared_w.store(w, Ordering::Relaxed);
+                    shared_h.store(h, Ordering::Relaxed);
+                    unsafe {
+                        MoveWindow(hwnd, 0, 0, w as c_int, h as c_int, 1);
+                    }
+                    match &mut renderer {
+                        WinRenderer::Gl { backend, .. } => backend.resize(w, h),
+                        WinRenderer::Gdi { backend, bgra_buf } => {
+                            backend.resize(w, h);
+                            bgra_buf.resize((w * h * 4) as usize, 0);
+                        }
+                    }
+                }
+            }
+        }
+
         // 1. Drain Win32 input/resize events from lock-free SPSC queue
         while let Some(ev) = ev_rx.pop() {
             match ev {
@@ -676,8 +749,8 @@ fn run_win32_loop(
                 }
                 WinEvent::Wheel(delta) => draw.input.wheel += delta,
                 WinEvent::Resize(nw, nh) => {
-                    let nw = nw.max(480);
-                    let nh = nh.max(320);
+                    let nw = nw.max(1);
+                    let nh = nh.max(1);
                     if nw != w || nh != h {
                         w = nw;
                         h = nh;
@@ -735,11 +808,26 @@ fn run_win32_loop(
                     view.vectorscope.extend_from_slice(pts);
                 }
             }
+            if let Ok(st) = hub.story.try_lock() {
+                view.story_view.sync_from(&st);
+            }
             view.dropped_samples = hub.dropped_samples.load(Ordering::Relaxed);
 
-            if view.loudness_history.is_empty() && last_history_len > 0 {
+            if (view.loudness_history.is_empty() && last_history_len > 0) || view.pending_reset {
+                view.pending_reset = false;
                 if let Ok(mut tx) = hub.cmd_tx.try_lock() {
                     let _ = tx.push(WorkerCmd::ResetIntegrated);
+                }
+            }
+            if let Some(p) = view.pending_lint_profile.take() {
+                if let Ok(mut tx) = hub.cmd_tx.try_lock() {
+                    let _ = tx.push(WorkerCmd::SetLintProfile(p));
+                }
+            }
+            if view.pending_export {
+                view.pending_export = false;
+                if let Ok(mut tx) = hub.cmd_tx.try_lock() {
+                    let _ = tx.push(WorkerCmd::ExportReport);
                 }
             }
             if let Some(scale) = view.pending_freq_scale.take() {

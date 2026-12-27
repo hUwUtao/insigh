@@ -8,3 +8,4 @@ license.workspace = true
 insigh = { path = "../app" }
 insigh-dsp = { path = "../dsp" }
 insigh-gfx = { path = "../gfx" }
+insigh-lint = { path = "../lint" }

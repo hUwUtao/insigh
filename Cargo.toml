@@ -2,6 +2,7 @@
 members = [
     "crates/rt",
     "crates/dsp",
+    "crates/lint",
     "crates/gfx",
     "crates/app",
     "crates/harness",
@@ -25,3 +26,6 @@ panic = "unwind"
 inherits = "release"
 strip = false
 debug = "line-tables-only"
+
+[profile.shell]
+inherits = "release"

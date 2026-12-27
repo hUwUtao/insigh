@@ -198,7 +198,7 @@ impl Default for Camera3D {
             pan_y: 0.0,
             height_scale: 0.58,
             mesh_res: None,
-            show_wireframe: true,
+            show_wireframe: false,
             show_grid: true,
             palette: crate::colormap::Palette::Inferno,
             freq_labels: Vec::new(),

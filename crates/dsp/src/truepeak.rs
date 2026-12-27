@@ -86,6 +86,10 @@ pub struct TruePeakMeter {
     per_ch_max_db: [f32; MAX_CHANNELS],
     momentary_lin: f32,
     overall_max_lin: f32,
+    slot_max_lin: f32,
+    over_thresh_lin: f32,
+    slot_overs: u16,
+    in_over: bool,
     decay_coeff: f32,
     channels: usize,
 }
@@ -102,6 +106,10 @@ impl TruePeakMeter {
             per_ch_max_db: [f32::NEG_INFINITY; MAX_CHANNELS],
             momentary_lin: 0.0,
             overall_max_lin: 0.0,
+            slot_max_lin: 0.0,
+            over_thresh_lin: 0.891_250_9, // -1.0 dBTP
+            slot_overs: 0,
+            in_over: false,
             decay_coeff: 0.9999,
             channels: 2,
         }
@@ -133,63 +141,98 @@ impl TruePeakMeter {
         self.per_ch_max_db = [f32::NEG_INFINITY; MAX_CHANNELS];
         self.momentary_lin = 0.0;
         self.overall_max_lin = 0.0;
+        self.slot_max_lin = 0.0;
+        self.slot_overs = 0;
+        self.in_over = false;
+    }
+
+    /// Set the true-peak over detection threshold in dBTP (default `-1.0`).
+    #[inline]
+    pub fn set_over_threshold_db(&mut self, db: f32) {
+        self.over_thresh_lin = 10.0_f32.powf(db / 20.0);
+    }
+
+    /// Drain per-slot maximum true peak (dBTP) and over-event count.
+    #[inline]
+    pub fn take_slot_stats(&mut self) -> (f32, u16) {
+        let tp_db = lin_to_db(self.slot_max_lin as f64);
+        let overs = self.slot_overs;
+        self.slot_max_lin = 0.0;
+        self.slot_overs = 0;
+        (tp_db, overs)
+    }
+
+    /// Process a single interleaved audio frame (`frame.len() >= channels`).
+    #[inline]
+    pub fn process_frame(&mut self, frame: &[f32]) {
+        let ch = frame.len().min(MAX_CHANNELS);
+        let factor = self.factor;
+        let write_pos = self.hist_pos;
+        let mut frame_max = 0.0f32;
+
+        for c in 0..ch {
+            let s = frame[c];
+            self.history[c][write_pos] = s;
+            let mut ch_peak = s.abs();
+
+            if factor > 1 {
+                let hist = &self.history[c];
+                for p in 0..factor {
+                    let c_row = &self.coeffs[p];
+                    let mut acc = 0.0f32;
+                    let mut idx = write_pos;
+                    for &tap in c_row {
+                        acc += hist[idx] * tap;
+                        idx = if idx == 0 {
+                            TAPS_PER_PHASE - 1
+                        } else {
+                            idx - 1
+                        };
+                    }
+                    let a = acc.abs();
+                    if a > ch_peak {
+                        ch_peak = a;
+                    }
+                }
+            }
+
+            if ch_peak > self.per_ch_max[c] {
+                self.per_ch_max[c] = ch_peak;
+                self.per_ch_max_db[c] = lin_to_db(ch_peak as f64);
+            }
+            if ch_peak > frame_max {
+                frame_max = ch_peak;
+            }
+        }
+
+        self.hist_pos = (write_pos + 1) % TAPS_PER_PHASE;
+        if frame_max > self.overall_max_lin {
+            self.overall_max_lin = frame_max;
+        }
+        if frame_max > self.slot_max_lin {
+            self.slot_max_lin = frame_max;
+        }
+        if frame_max > self.over_thresh_lin {
+            if !self.in_over {
+                self.slot_overs = self.slot_overs.saturating_add(1);
+                self.in_over = true;
+            }
+        } else {
+            self.in_over = false;
+        }
+        if frame_max > self.momentary_lin {
+            self.momentary_lin = frame_max;
+        } else {
+            self.momentary_lin *= self.decay_coeff;
+        }
     }
 
     /// Process interleaved audio frames (zero allocations).
     pub fn process_interleaved(&mut self, samples: &[f32], channels: usize) {
-        let ch = channels.min(MAX_CHANNELS);
         let frames = samples.len() / channels;
-        let factor = self.factor;
-
         for f in 0..frames {
             let base = f * channels;
-            let write_pos = self.hist_pos;
-            let mut frame_max = 0.0f32;
-
-            for c in 0..ch {
-                let s = samples[base + c];
-                self.history[c][write_pos] = s;
-                let mut ch_peak = s.abs();
-
-                if factor > 1 {
-                    let hist = &self.history[c];
-                    for p in 0..factor {
-                        let c_row = &self.coeffs[p];
-                        let mut acc = 0.0f32;
-                        let mut idx = write_pos;
-                        for &tap in c_row {
-                            acc += hist[idx] * tap;
-                            idx = if idx == 0 {
-                                TAPS_PER_PHASE - 1
-                            } else {
-                                idx - 1
-                            };
-                        }
-                        let a = acc.abs();
-                        if a > ch_peak {
-                            ch_peak = a;
-                        }
-                    }
-                }
-
-                if ch_peak > self.per_ch_max[c] {
-                    self.per_ch_max[c] = ch_peak;
-                    self.per_ch_max_db[c] = lin_to_db(ch_peak as f64);
-                }
-                if ch_peak > frame_max {
-                    frame_max = ch_peak;
-                }
-            }
-
-            self.hist_pos = (write_pos + 1) % TAPS_PER_PHASE;
-            if frame_max > self.overall_max_lin {
-                self.overall_max_lin = frame_max;
-            }
-            if frame_max > self.momentary_lin {
-                self.momentary_lin = frame_max;
-            } else {
-                self.momentary_lin *= self.decay_coeff;
-            }
+            self.process_frame(&samples[base..base + channels]);
         }
     }
 

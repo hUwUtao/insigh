@@ -1,0 +1,49 @@
+name: Build Windows
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: false
+        default: dev
+  workflow_dispatch:
+    inputs:
+      version:
+        type: string
+        required: false
+        default: dev
+
+jobs:
+  build-windows:
+    name: Windows x86_64 MSVC (CLAP + VST3)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release plugin
+        run: cargo build --release -p insigh --features clap,vst3
+      - name: Check binary size budget
+        run: cargo xtask size
+      - name: Package CLAP + VST3 bundles
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ inputs.version }}"
+          $stage = "dist\insigh-windows-x86_64"
+          $vst3Bin = "$stage\Insigh.vst3\Contents\x86_64-win"
+          New-Item -ItemType Directory -Force -Path $vst3Bin | Out-Null
+          Copy-Item "target\release\insigh.dll" "$stage\Insigh.clap"
+          Copy-Item "target\release\insigh.dll" "$vst3Bin\Insigh.vst3"
+          Copy-Item "README.md" "$stage\README.md"
+          $zip = "dist\insigh-$ver-windows-x86_64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  insigh-$ver-windows-x86_64.zip" | Out-File -Encoding ascii "$zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: insigh-windows-x86_64
+          path: |
+            dist/*.zip
+            dist/*.sha256

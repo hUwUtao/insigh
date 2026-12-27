@@ -6,25 +6,33 @@
 
 #![warn(missing_docs)]
 
+pub mod bands;
+pub mod integrity;
 pub mod kweight;
 pub mod layout;
 pub mod levels;
 pub mod loudness;
+pub mod lowend;
 pub mod spectrogram;
 pub mod spectrum;
 pub mod stereo;
+pub mod timeline;
 pub mod truepeak;
 
+pub use bands::{BandAnalyzer, BandSlot, MACRO_BANDS, MACRO_EDGES_HZ, MACRO_LABELS, THIRD_OCT_BANDS, THIRD_OCT_CENTERS_HZ};
 use insigh_rt::DenormalGuard;
+pub use integrity::{IntegrityAnalyzer, IntegritySlot};
 pub use layout::{ChannelLayout, MAX_CHANNELS};
 pub use levels::{LevelMetrics, LevelsMeter};
-pub use loudness::{LoudnessMeter, LoudnessMetrics, LoudnessTarget};
+pub use loudness::{LoudnessBlockEvent, LoudnessMeter, LoudnessMetrics, LoudnessTarget};
+pub use lowend::{LOW_END_CUTOFF_HZ, LowEndAnalyzer, LowEndMetrics};
 pub use spectrogram::SpectrogramRow;
 pub use spectrum::{
     AnalysisMode, DISPLAY_BINS, DecayRate, FftSize, FreqScale, SpectrumAnalyzer, SpectrumFrame,
     TransformMode, WindowKind,
 };
 pub use stereo::{StereoAnalyzer, StereoMetrics, VecPoint, MAX_VEC_POINTS};
+pub use timeline::{Slot, WavePeak, WavePeakBuilder};
 pub use truepeak::TruePeakMeter;
 
 /// Maximum number of channels supported by [`Analyzer`].
@@ -115,6 +123,10 @@ pub struct Outputs<'a> {
     pub on_spectrogram_row: Option<&'a mut dyn FnMut(&SpectrogramRow)>,
     /// Optional vectorscope point buffer (written with decimated M/S points).
     pub vectorscope: Option<&'a mut Vec<VecPoint>>,
+    /// Optional 100 ms timeline analysis slot callback.
+    pub on_slot: Option<&'a mut dyn FnMut(&Slot)>,
+    /// Optional 10 ms stereo waveform peak callback.
+    pub on_wave: Option<&'a mut dyn FnMut(&WavePeak)>,
 }
 
 /// Complete multi-channel audio analyzer engine.
@@ -138,6 +150,12 @@ pub struct Analyzer {
     truepeak: TruePeakMeter,
     spectrum: SpectrumAnalyzer,
     stereo: StereoAnalyzer,
+    integrity: IntegrityAnalyzer,
+    lowend: LowEndAnalyzer,
+    bands: BandAnalyzer,
+    wave_builder: WavePeakBuilder,
+    tp_ring_3s: [f32; 30],
+    tp_ring_pos: usize,
     mono_scratch: Vec<f32>,
     frames_processed: u64,
 }
@@ -163,6 +181,12 @@ impl Analyzer {
             truepeak: TruePeakMeter::new(),
             spectrum: SpectrumAnalyzer::new(),
             stereo: StereoAnalyzer::new(),
+            integrity: IntegrityAnalyzer::new(),
+            lowend: LowEndAnalyzer::new(),
+            bands: BandAnalyzer::new(),
+            wave_builder: WavePeakBuilder::new(),
+            tp_ring_3s: [f32::NEG_INFINITY; 30],
+            tp_ring_pos: 0,
             mono_scratch: Vec::new(),
             frames_processed: 0,
         }
@@ -198,8 +222,37 @@ impl Analyzer {
             cfg.tilt_db_per_oct,
         );
         self.stereo.prepare(self.sample_rate, self.layout);
+        self.integrity.prepare(self.sample_rate, ch);
+        self.lowend.prepare(self.sample_rate, self.layout);
+        self.bands.prepare(self.sample_rate, cfg.fft_size.samples());
+        self.wave_builder.prepare(self.sample_rate, self.layout);
+        self.tp_ring_3s = [f32::NEG_INFINITY; 30];
+        self.tp_ring_pos = 0;
         self.mono_scratch.resize(4096, 0.0);
         self.frames_processed = 0;
+    }
+
+    /// Re-prepare sample rate, channel count, and layout while preserving user FFT/analysis settings.
+    pub fn reprepare(&mut self, sample_rate: f64, channels: usize, layout: ChannelLayout) {
+        let cfg = AnalyzerConfig {
+            layout,
+            fft_size: self.fft_size,
+            window: self.window,
+            analysis_mode: self.analysis_mode,
+            overlap: self.overlap,
+            spectrum_bins: self.spectrum_bins,
+            db_floor: self.db_floor,
+            db_ceil: self.db_ceil,
+            tilt_db_per_oct: self.tilt_db_per_oct,
+            spectral_enabled: self.spectral_enabled,
+        };
+        self.prepare(sample_rate, channels, &cfg);
+    }
+
+    /// Set true-peak over detection ceiling in dBTP (default `-1.0`).
+    #[inline]
+    pub fn set_true_peak_ceiling_db(&mut self, db: f32) {
+        self.truepeak.set_over_threshold_db(db);
     }
 
     /// Enable or disable spectral analysis (FFT + spectrogram) without reallocating.
@@ -214,6 +267,8 @@ impl Analyzer {
         self.layout = reconciled;
         self.loudness.set_layout(reconciled);
         self.stereo.prepare(self.sample_rate, reconciled);
+        self.lowend.prepare(self.sample_rate, reconciled);
+        self.wave_builder.prepare(self.sample_rate, reconciled);
     }
 
     /// Change frequency axis scale (logarithmic or linear).
@@ -242,6 +297,7 @@ impl Analyzer {
             self.db_ceil,
             self.tilt_db_per_oct,
         );
+        self.bands.prepare(self.sample_rate, fft_size.samples());
     }
 
     /// Switch Fourier / spectral transform algorithm (`STFT` / `CQT` / `PSD` / `HARM`).
@@ -261,6 +317,88 @@ impl Analyzer {
         self.loudness.reset();
         self.levels.reset_holds();
         self.truepeak.reset();
+        self.integrity.reset();
+        self.lowend.reset();
+        self.bands.reset();
+        self.wave_builder.reset();
+        self.tp_ring_3s = [f32::NEG_INFINITY; 30];
+        self.tp_ring_pos = 0;
+    }
+
+    fn feed_spectral_slice(&mut self, samples: &[f32], ch: usize, out: &mut Outputs<'_>) {
+        let num_frames = samples.len() / ch;
+        if num_frames == 0 {
+            return;
+        }
+        let is_ambi = self.layout.is_ambisonics();
+        let mode = self.analysis_mode;
+        let inv = 1.0 / (ch as f32).sqrt();
+        const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+        let mut offset = 0;
+        while offset < num_frames {
+            let chunk = (num_frames - offset).min(self.mono_scratch.len());
+            let scratch = &mut self.mono_scratch[..chunk];
+            let src = &samples[offset * ch..(offset + chunk) * ch];
+            match mode {
+                AnalysisMode::Mid if ch >= 2 => {
+                    for (i, d) in scratch.iter_mut().enumerate() {
+                        let base = i * ch;
+                        *d = (src[base] + src[base + 1]) * INV_SQRT2;
+                    }
+                }
+                AnalysisMode::Side if ch >= 2 => {
+                    for (i, d) in scratch.iter_mut().enumerate() {
+                        let base = i * ch;
+                        *d = (src[base] - src[base + 1]) * INV_SQRT2;
+                    }
+                }
+                AnalysisMode::Peak => {
+                    for (i, d) in scratch.iter_mut().enumerate() {
+                        let base = i * ch;
+                        let mut best = 0.0f32;
+                        for c in 0..ch {
+                            let v = src[base + c];
+                            if v.abs() > best.abs() {
+                                best = v;
+                            }
+                        }
+                        *d = best;
+                    }
+                }
+                _ if is_ambi => {
+                    for (i, d) in scratch.iter_mut().enumerate() {
+                        *d = src[i * ch];
+                    }
+                }
+                _ => {
+                    for (i, d) in scratch.iter_mut().enumerate() {
+                        let base = i * ch;
+                        let mut sum = 0.0f32;
+                        for c in 0..ch {
+                            sum += src[base + c];
+                        }
+                        *d = sum * inv;
+                    }
+                }
+            }
+            let bands = &mut self.bands;
+            let mut on_power = |pow: &[f32], bin_hz: f32| {
+                bands.push_power_frame(pow, bin_hz);
+            };
+            let row_cb: Option<&mut dyn FnMut(&SpectrogramRow)> =
+                match out.on_spectrogram_row.as_deref_mut() {
+                    Some(cb) => Some(cb),
+                    None => None,
+                };
+            self.spectrum.process_mono_with_power(
+                scratch,
+                out.spectrum.as_deref_mut(),
+                row_cb,
+                Some(&mut on_power),
+            );
+            offset += chunk;
+        }
     }
 
     /// Process interleaved audio frames `[f0_c0, f0_c1, ..., f1_c0, f1_c1, ...]`.
@@ -275,81 +413,101 @@ impl Analyzer {
         let num_frames = interleaved.len() / ch;
         let samples = &interleaved[..num_frames * ch];
 
-        // Loudness (BS.1770-4 / EBU R128)
-        self.loudness.process_interleaved(samples, ch);
-
-        // True peak (4x <=96kHz, 2x <=192kHz, 1x >192kHz polyphase FIR)
-        self.truepeak.process_interleaved(samples, ch);
-
-        // Sample peak + RMS
+        // Sample peak + RMS (full block)
         self.levels.process_interleaved(samples, ch);
 
-        // Stereo / spatial correlation & vectorscope
+        // Stereo / spatial correlation & vectorscope (full block)
         self.stereo
             .process_interleaved(samples, ch, out.vectorscope.as_deref_mut());
 
-        // Downmix to mono for spectrum/spectrogram when enabled
-        if self.spectral_enabled {
-            let is_ambi = self.layout.is_ambisonics();
-            let mode = self.analysis_mode;
-            let inv = 1.0 / (ch as f32).sqrt();
-            const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
-            let mut offset = 0;
-            while offset < num_frames {
-                let chunk = (num_frames - offset).min(self.mono_scratch.len());
-                let scratch = &mut self.mono_scratch[..chunk];
-                let src = &samples[offset * ch..(offset + chunk) * ch];
-                match mode {
-                    AnalysisMode::Mid if ch >= 2 => {
-                        for (i, d) in scratch.iter_mut().enumerate() {
-                            let base = i * ch;
-                            *d = (src[base] + src[base + 1]) * INV_SQRT2;
-                        }
-                    }
-                    AnalysisMode::Side if ch >= 2 => {
-                        for (i, d) in scratch.iter_mut().enumerate() {
-                            let base = i * ch;
-                            *d = (src[base] - src[base + 1]) * INV_SQRT2;
-                        }
-                    }
-                    AnalysisMode::Peak => {
-                        for (i, d) in scratch.iter_mut().enumerate() {
-                            let base = i * ch;
-                            let mut best = 0.0f32;
-                            for c in 0..ch {
-                                let v = src[base + c];
-                                if v.abs() > best.abs() {
-                                    best = v;
-                                }
-                            }
-                            *d = best;
-                        }
-                    }
-                    _ if is_ambi => {
-                        for (i, d) in scratch.iter_mut().enumerate() {
-                            *d = src[i * ch];
-                        }
-                    }
-                    _ => {
-                        for (i, d) in scratch.iter_mut().enumerate() {
-                            let base = i * ch;
-                            let mut sum = 0.0f32;
-                            for c in 0..ch {
-                                sum += src[base + c];
-                            }
-                            *d = sum * inv;
-                        }
+        // Frame-stepped loudness, true-peak, integrity, low-end, waveform peaks, and 100 ms slot emission
+        let mut spec_cursor = 0usize;
+        for f in 0..num_frames {
+            let base = f * ch;
+            let frame = &samples[base..base + ch];
+
+            self.truepeak.process_frame(frame);
+            self.integrity.process_frame(frame);
+            self.lowend.process_frame(frame);
+
+            if let Some(wp) = self.wave_builder.push_frame(frame) {
+                if let Some(cb) = out.on_wave.as_deref_mut() {
+                    cb(&wp);
+                }
+            }
+
+            if let Some(block_ev) = self.loudness.process_frame(frame) {
+                // Advance spectral analysis up to this exact 100 ms boundary so bands align with the slot
+                if self.spectral_enabled && (f + 1) > spec_cursor {
+                    self.feed_spectral_slice(&samples[spec_cursor * ch..(f + 1) * ch], ch, out);
+                    spec_cursor = f + 1;
+                }
+
+                let integ = self.integrity.take_slot();
+                let (tp_db, overs) = self.truepeak.take_slot_stats();
+                let band_slot = self.bands.take_slot();
+                let low = self.lowend.metrics();
+                let stereo_m = self.stereo.metrics();
+
+                // 3-second rolling max true peak for instantaneous PSR (matching Dynameter)
+                self.tp_ring_3s[self.tp_ring_pos] = tp_db;
+                self.tp_ring_pos = (self.tp_ring_pos + 1) % 30;
+                let mut tp_3s_max = f32::NEG_INFINITY;
+                for &v in &self.tp_ring_3s {
+                    if v > tp_3s_max {
+                        tp_3s_max = v;
                     }
                 }
-                let spec_out = out.spectrum.as_deref_mut();
-                let row_cb: Option<&mut dyn FnMut(&SpectrogramRow)> =
-                    match out.on_spectrogram_row.as_deref_mut() {
-                        Some(cb) => Some(cb),
-                        None => None,
+                let psr_db = if block_ev.metrics.short_term_lufs.is_finite() && tp_3s_max.is_finite()
+                {
+                    tp_3s_max - block_ev.metrics.short_term_lufs
+                } else {
+                    f32::NAN
+                };
+
+                let is_silent = (!integ.slot_peak_db.is_finite() || integ.slot_peak_db < -90.0)
+                    && integ.clips == 0
+                    && overs == 0
+                    && integ.clicks == 0;
+
+                if let Some(cb) = out.on_slot.as_deref_mut() {
+                    let slot = Slot {
+                        idx: block_ev.block_idx,
+                        m_lufs: block_ev.metrics.momentary_lufs,
+                        s_lufs: block_ev.metrics.short_term_lufs,
+                        i_lufs: block_ev.metrics.integrated_lufs,
+                        lra_lu: block_ev.metrics.lra_lu,
+                        peak_db: integ.slot_peak_db,
+                        rms_db: integ.slot_rms_db,
+                        tp_db,
+                        psr_db,
+                        bands_db: band_slot.bands_db,
+                        third_oct_db: band_slot.third_oct_db,
+                        sub_30_db: band_slot.sub_30_db,
+                        ultra_20k_db: band_slot.ultra_20k_db,
+                        centroid_hz: band_slot.centroid_hz,
+                        corr: stereo_m.correlation,
+                        corr_low: low.corr_low,
+                        side_low_db: low.side_low_db,
+                        balance_db: block_ev.balance_db,
+                        mono_loss_lu: block_ev.mono_loss_lu,
+                        clips: integ.clips,
+                        overs,
+                        clicks: integ.clicks,
+                        dc_db: integ.dc_db,
+                        zero_run_ms: integ.zero_run_max_ms,
+                        cur_zero_run_ms: integ.cur_zero_run_ms,
+                        lsb_mask: integ.lsb_mask,
+                        is_silent,
                     };
-                self.spectrum.process_mono(scratch, spec_out, row_cb);
-                offset += chunk;
+                    cb(&slot);
+                }
             }
+        }
+
+        // Flush any remaining frames after the last 100 ms boundary into the spectral analyzer
+        if self.spectral_enabled && num_frames > spec_cursor {
+            self.feed_spectral_slice(&samples[spec_cursor * ch..num_frames * ch], ch, out);
         }
 
         self.frames_processed = self.frames_processed.wrapping_add(num_frames as u64);

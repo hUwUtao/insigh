@@ -209,6 +209,17 @@ unsafe extern "C" {
     fn XSelectInput(display: *mut Display, w: Window, event_mask: i64) -> c_int;
     fn XMapWindow(display: *mut Display, w: Window) -> c_int;
     fn XResizeWindow(display: *mut Display, w: Window, width: c_uint, height: c_uint) -> c_int;
+    fn XGetGeometry(
+        display: *mut Display,
+        d: Drawable,
+        root_return: *mut Window,
+        x_return: *mut c_int,
+        y_return: *mut c_int,
+        width_return: *mut c_uint,
+        height_return: *mut c_uint,
+        border_width_return: *mut c_uint,
+        depth_return: *mut c_uint,
+    ) -> c_int;
     fn XCreateGC(
         display: *mut Display,
         d: Drawable,
@@ -584,6 +595,20 @@ fn run_x11_loop(
     }
     let screen = unsafe { XDefaultScreen(display) };
 
+    // Query actual attached parent window geometry so child fills 100% (no HiDPI / host-scale margin).
+    {
+        let (mut root, mut gx, mut gy, mut gw, mut gh, mut bw, mut dp) = (0, 0, 0, 0, 0, 0, 0);
+        if unsafe { XGetGeometry(display, parent_win, &mut root, &mut gx, &mut gy, &mut gw, &mut gh, &mut bw, &mut dp) } != 0
+            && gw > 0
+            && gh > 0
+        {
+            w = gw;
+            h = gh;
+            shared_w.store(w, Ordering::Relaxed);
+            shared_h.store(h, Ordering::Relaxed);
+        }
+    }
+
     let mut view = AnalyzerView::new();
     if let Some(hub) = &hub {
         if let Ok(st) = hub.ui_state.lock() {
@@ -636,10 +661,35 @@ fn run_x11_loop(
     while !stop.load(Ordering::Acquire) {
         let frame_start = Instant::now();
 
-        // 1. Handle host-requested resize
+        // 1. Keep child window locked 1:1 to parent geometry + handle host-requested resize
+        {
+            let (mut root, mut gx, mut gy, mut gw, mut gh, mut bw, mut dp) = (0, 0, 0, 0, 0, 0, 0);
+            if unsafe { XGetGeometry(display, parent_win, &mut root, &mut gx, &mut gy, &mut gw, &mut gh, &mut bw, &mut dp) } != 0
+                && gw > 0
+                && gh > 0
+                && (gw != w || gh != h)
+            {
+                w = gw;
+                h = gh;
+                shared_w.store(w, Ordering::Relaxed);
+                shared_h.store(h, Ordering::Relaxed);
+                match &mut renderer {
+                    RenderBackend::Gl { backend, .. } => backend.resize(w, h),
+                    RenderBackend::Soft {
+                        backend, bgrx_buf, ..
+                    } => {
+                        backend.resize(w, h);
+                        bgrx_buf.resize((w * h * 4) as usize, 0);
+                    }
+                }
+                unsafe {
+                    XResizeWindow(display, window, w, h);
+                }
+            }
+        }
         if resize_dirty.swap(false, Ordering::AcqRel) {
-            let nw = shared_w.load(Ordering::Relaxed).max(480);
-            let nh = shared_h.load(Ordering::Relaxed).max(320);
+            let nw = shared_w.load(Ordering::Relaxed).max(1);
+            let nh = shared_h.load(Ordering::Relaxed).max(1);
             if nw != w || nh != h {
                 w = nw;
                 h = nh;

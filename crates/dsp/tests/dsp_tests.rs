@@ -37,6 +37,8 @@ fn loudness_1khz_stereo_matches_bs1770() {
             spectrum: None,
             on_spectrogram_row: None,
             vectorscope: None,
+            on_slot: None,
+            on_wave: None,
         },
     );
     assert!(
@@ -72,6 +74,8 @@ fn block_split_invariance() {
             spectrum: None,
             on_spectrogram_row: None,
             vectorscope: None,
+            on_slot: None,
+            on_wave: None,
         },
     );
 
@@ -90,6 +94,8 @@ fn block_split_invariance() {
                 spectrum: None,
                 on_spectrogram_row: None,
                 vectorscope: None,
+                on_slot: None,
+                on_wave: None,
             },
         );
         pos += take;
@@ -127,6 +133,8 @@ fn true_peak_catches_intersample_peak() {
             spectrum: None,
             on_spectrogram_row: None,
             vectorscope: None,
+            on_slot: None,
+            on_wave: None,
         },
     );
     assert!(
@@ -172,6 +180,8 @@ fn surround_81_and_ambisonics_iem_supported() {
                 spectrum: None,
                 on_spectrogram_row: Some(&mut cb),
                 vectorscope: None,
+                on_slot: None,
+                on_wave: None,
             },
         );
         assert_eq!(snap.channels, ch);
@@ -195,6 +205,8 @@ fn zero_alloc_during_process() {
         for _ in 0..10 {
             vec_pts.clear();
             let mut row_cb = |_r: &insigh_dsp::SpectrogramRow| {};
+            let mut slot_cb = |_s: &insigh_dsp::Slot| {};
+            let mut wave_cb = |_w: &insigh_dsp::WavePeak| {};
             a.process(
                 &sig,
                 &mut Outputs {
@@ -202,8 +214,125 @@ fn zero_alloc_during_process() {
                     spectrum: Some(&mut spec),
                     on_spectrogram_row: Some(&mut row_cb),
                     vectorscope: Some(&mut vec_pts),
+                    on_slot: Some(&mut slot_cb),
+                    on_wave: Some(&mut wave_cb),
                 },
             );
         }
     });
+}
+
+#[test]
+fn slot_cadence_and_integrity_detectors() {
+    for sr in [44_100.0, 48_000.0, 96_000.0] {
+        let frames = (sr * 1.0) as usize; // 1.0 s -> 10 slots, 100 wave peaks
+        let mut sig = sine_stereo(sr, 440.0, 0.25, frames);
+        // Inject 1 flat-top clip run (5 samples at 1.0) on L at 0.25 s
+        let clip_at = (sr * 0.25) as usize;
+        for k in 0..5 {
+            sig[(clip_at + k) * 2] = 1.0;
+        }
+        // Inject 1 isolated click impulse on R at 0.65 s
+        let click_at = (sr * 0.65) as usize;
+        sig[click_at * 2 + 1] += 0.5;
+
+        let mut a = Analyzer::new();
+        a.prepare(sr, 2, &AnalyzerConfig::default());
+        let mut snap = AnalysisSnapshot::default();
+        let mut slots = Vec::new();
+        let mut waves = Vec::new();
+        let mut on_slot = |s: &insigh_dsp::Slot| slots.push(*s);
+        let mut on_wave = |w: &insigh_dsp::WavePeak| waves.push(*w);
+        a.process(
+            &sig,
+            &mut Outputs {
+                snapshot: &mut snap,
+                spectrum: None,
+                on_spectrogram_row: None,
+                vectorscope: None,
+                on_slot: Some(&mut on_slot),
+                on_wave: Some(&mut on_wave),
+            },
+        );
+        assert_eq!(slots.len(), 10, "expected 10 slots/s at {sr} Hz");
+        assert_eq!(waves.len(), 100, "expected 100 wave peaks/s at {sr} Hz");
+        let total_clips: u32 = slots.iter().map(|s| s.clips as u32).sum();
+        let total_clicks: u32 = slots.iter().map(|s| s.clicks as u32).sum();
+        assert!(total_clips >= 1, "expected clip detected at {sr} Hz");
+        assert!(total_clicks >= 1, "expected click detected at {sr} Hz");
+    }
+}
+
+#[test]
+fn dc_offset_and_lowend_phase_and_bands() {
+    let sr = 48_000.0;
+    let frames = 48_000; // 1 s
+
+    // 1. Pure DC offset at -20 dBFS (0.1)
+    let dc_sig = vec![0.1f32; frames * 2];
+    let mut a = Analyzer::new();
+    a.prepare(sr, 2, &AnalyzerConfig::default());
+    let mut snap = AnalysisSnapshot::default();
+    let mut slots = Vec::new();
+    let mut on_slot = |s: &insigh_dsp::Slot| slots.push(*s);
+    a.process(
+        &dc_sig,
+        &mut Outputs {
+            snapshot: &mut snap,
+            spectrum: None,
+            on_spectrogram_row: None,
+            vectorscope: None,
+            on_slot: Some(&mut on_slot),
+            on_wave: None,
+        },
+    );
+    let last_dc = slots.last().unwrap().dc_db;
+    assert!((last_dc - (-20.0)).abs() < 0.5, "got DC = {last_dc} dBFS");
+
+    // 2. Inverted-polarity 80 Hz sine -> corr_low < -0.9
+    let mut inv_low = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let s = (TAU * 80.0 * (i as f64) / sr).sin() as f32 * 0.3;
+        inv_low.push(s);
+        inv_low.push(-s);
+    }
+    a.prepare(sr, 2, &AnalyzerConfig::default());
+    slots.clear();
+    let mut on_slot2 = |s: &insigh_dsp::Slot| slots.push(*s);
+    a.process(
+        &inv_low,
+        &mut Outputs {
+            snapshot: &mut snap,
+            spectrum: None,
+            on_spectrogram_row: None,
+            vectorscope: None,
+            on_slot: Some(&mut on_slot2),
+            on_wave: None,
+        },
+    );
+    let corr_low = slots.last().unwrap().corr_low;
+    assert!(corr_low < -0.9, "expected corr_low < -0.9, got {corr_low}");
+
+    // 3. 3500 Hz sine -> lands predominantly in Presence band (index 4: 2k..6k)
+    let pres_sig = sine_stereo(sr, 3500.0, 0.25, frames);
+    a.prepare(sr, 2, &AnalyzerConfig::default());
+    slots.clear();
+    let mut on_slot3 = |s: &insigh_dsp::Slot| slots.push(*s);
+    a.process(
+        &pres_sig,
+        &mut Outputs {
+            snapshot: &mut snap,
+            spectrum: None,
+            on_spectrogram_row: None,
+            vectorscope: None,
+            on_slot: Some(&mut on_slot3),
+            on_wave: None,
+        },
+    );
+    let bands = slots.last().unwrap().bands_db;
+    assert!(
+        bands[4] > bands[0] + 30.0 && bands[4] > bands[3] + 20.0,
+        "expected Presence band dominant, got {:?}",
+        bands
+    );
 }

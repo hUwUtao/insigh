@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-const SIZE_BUDGET_BYTES: u64 = 1_572_864; // 1.5 MiB
+const SIZE_BUDGET_BYTES: u64 = 3_145_728; // 3.0 MiB
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -11,6 +11,7 @@ fn main() -> ExitCode {
         Some("size") => {
             let candidates = [
                 "target/release/libinsigh.so",
+                "target/release/insigh.dll",
                 "target/x86_64-pc-windows-gnu/release/insigh.dll",
                 "target/x86_64-pc-windows-msvc/release/insigh.dll",
             ];

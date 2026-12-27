@@ -253,7 +253,8 @@ uniform float u_rows;
 in vec2 v_uv;
 out vec4 o_col;
 void main() {
-    float row = fract((u_head - 0.5) / u_rows - v_uv.y);
+    float v_safe = clamp(v_uv.y, 0.0, 1.0) * max(u_rows - 2.0, 1.0) / u_rows;
+    float row = fract((u_head - 1.0) / u_rows - v_safe + 0.5 / u_rows);
     float s = texture(u_hist, vec2(v_uv.x, row)).r;
     vec3 col = texture(u_lut, vec2(clamp(s, 0.0, 1.0), 0.5)).rgb;
     o_col = vec4(col, 1.0);
@@ -272,43 +273,111 @@ out float v_h;
 out float v_v;
 out float v_shade;
 out vec2 v_uv;
+out float v_skirt;         // 0.0 = top surface, 1.0 = side-fill wall
+out float v_skirt_y;       // 1.0 = top crease rim, 0.0 = floor base
+out float v_front_edge;    // 1.0 on front live spectrum crease
 
-float sample_h(vec2 uv) {
-    float row = fract((u_head - 0.5) / u_rows - uv.y);
-    return textureLod(u_hist, vec2(clamp(uv.x, 0.0, 1.0), row), 0.0).r;
+// Seam-safe ring lookup: maps uv.y in [0, 1] strictly inside [0.5, u_rows - 1.5]
+// so GL_LINEAR never blends across the newest/oldest row wrap boundary (kills flicker).
+float sample_raw(vec2 uv) {
+    float u = clamp(uv.x, 0.0, 1.0);
+    float v_safe = clamp(uv.y, 0.0, 1.0) * max(u_rows - 2.0, 1.0) / u_rows;
+    float row = fract((u_head - 1.0) / u_rows - v_safe + 0.5 / u_rows);
+    return textureLod(u_hist, vec2(u, row), 0.0).r;
+}
+
+// Gentle 3-tap horizontal filter to remove bin-level shimmer while keeping sharp peaks.
+float sample_h(vec2 uv, float du) {
+    float c = sample_raw(uv);
+    float l = sample_raw(vec2(max(uv.x - du * 0.5, 0.0), uv.y));
+    float r = sample_raw(vec2(min(uv.x + du * 0.5, 1.0), uv.y));
+    return 0.56 * c + 0.22 * (l + r);
 }
 
 void main() {
     int gx = int(u_grid.x);
     int gz = int(u_grid.y);
-    int cells_x = gx - 1;
-    int cell = gl_VertexID / 6;
+    int cx = gx - 1;
+    int cz = gz - 1;
+    int top_quads = cx * cz;
+    int quad = gl_VertexID / 6;
     int sub = gl_VertexID % 6;
-    int ix = cell % cells_x;
-    int iz = cell / cells_x;
 
-    ivec2 offs[6] = ivec2[](
-        ivec2(0, 0), ivec2(1, 0), ivec2(1, 1),
-        ivec2(0, 0), ivec2(1, 1), ivec2(0, 1)
-    );
-    ivec2 p = ivec2(ix, iz) + offs[sub];
-    vec2 uv = vec2(float(p.x) / float(gx - 1), float(p.y) / float(gz - 1));
-    float h = sample_h(uv);
+    float du = 1.0 / float(cx);
+    float dv = 1.0 / float(cz);
 
-    // Finite-difference normal in world space
-    float du = 1.0 / float(gx - 1);
-    float dv = 1.0 / float(gz - 1);
-    float hx = sample_h(vec2(min(uv.x + du, 1.0), uv.y));
-    float hz = sample_h(vec2(uv.x, min(uv.y + dv, 1.0)));
-    float dhx = (hx - h) * u_height / (1.6 * du);
-    float dhz = (hz - h) * u_height / (-1.24 * dv);
-    vec3 n = normalize(vec3(-dhx, 1.0, -dhz));
-    vec3 light = normalize(vec3(-0.35, 0.85, -0.39));
-    v_shade = 0.34 + 0.66 * clamp(dot(n, light), 0.0, 1.0);
+    vec2 uv = vec2(0.0);
+    float h = 0.0;
+    float wy = 0.0;
+    float skirt = 0.0;
+    float skirt_y = 1.0;
+    float front_edge = 0.0;
+    vec3 n = vec3(0.0, 1.0, 0.0);
+
+    if (quad < top_quads) {
+        // Main heightfield surface
+        int ix = quad % cx;
+        int iz = quad / cx;
+        ivec2 offs[6] = ivec2[](
+            ivec2(0, 0), ivec2(1, 0), ivec2(1, 1),
+            ivec2(0, 0), ivec2(1, 1), ivec2(0, 1)
+        );
+        ivec2 p = ivec2(ix, iz) + offs[sub];
+        uv = vec2(float(p.x) * du, float(p.y) * dv);
+        h = sample_h(uv, du);
+        wy = h * u_height;
+
+        // Central-difference normal (symmetric, zero half-cell phase shift)
+        float h_l = sample_h(vec2(max(uv.x - du, 0.0), uv.y), du);
+        float h_r = sample_h(vec2(min(uv.x + du, 1.0), uv.y), du);
+        float h_f = sample_h(vec2(uv.x, max(uv.y - dv, 0.0)), du);
+        float h_b = sample_h(vec2(uv.x, min(uv.y + dv, 1.0)), du);
+        float dhx = (h_r - h_l) * u_height / (3.2 * du);
+        float dhz = (h_b - h_f) * u_height / (-2.48 * dv);
+        n = normalize(vec3(-dhx, 1.0, -dhz));
+    } else {
+        // Side-fill skirts: 4 vertical walls closing the spectrogram into a solid block
+        int sq = quad - top_quads;
+        skirt = 1.0;
+        // 6 vertices of a vertical wall quad: (a, top), (b, top), (b, base), (a, top), (b, base), (a, base)
+        int end_idx[6] = int[](0, 1, 1, 0, 1, 0);
+        float y_fac[6] = float[](1.0, 1.0, 0.0, 1.0, 0.0, 0.0);
+        int e = end_idx[sub];
+        skirt_y = y_fac[sub];
+
+        if (sq < cx) {
+            // Front wall (uv.y = 0, newest live spectrum)
+            uv = vec2(float(sq + e) * du, 0.0);
+            n = vec3(0.0, 0.25, 0.97);
+            front_edge = 1.0;
+        } else if (sq < 2 * cx) {
+            // Back wall (uv.y = 1, oldest slice)
+            int i = sq - cx;
+            uv = vec2(float(i + e) * du, 1.0);
+            n = vec3(0.0, 0.25, -0.97);
+        } else if (sq < 2 * cx + cz) {
+            // Left wall (uv.x = 0, low-frequency edge)
+            int j = sq - 2 * cx;
+            uv = vec2(0.0, float(j + e) * dv);
+            n = vec3(-0.97, 0.25, 0.0);
+        } else {
+            // Right wall (uv.x = 1, high-frequency edge)
+            int j = sq - 2 * cx - cz;
+            uv = vec2(1.0, float(j + e) * dv);
+            n = vec3(0.97, 0.25, 0.0);
+        }
+        h = sample_h(uv, du);
+        wy = h * u_height * skirt_y;
+    }
+
+    vec3 light = normalize(vec3(-0.32, 0.86, 0.40));
+    float ndl = clamp(dot(n, light), 0.0, 1.0);
+    // Double-sided fill light so viewing from underneath / back stays legible
+    float ndl_back = clamp(dot(-n, light), 0.0, 1.0) * 0.35;
+    v_shade = 0.36 + 0.64 * max(ndl, ndl_back);
 
     // World position: newest slice (uv.y = 0) at FRONT (+z = +0.62), scrolling toward BACK (-z = -0.62)
     float wx = (uv.x - 0.5) * 1.6;
-    float wy = h * u_height;
     float wz = (0.5 - uv.y) * 1.24;
 
     float cy = cos(u_cam.x);
@@ -324,13 +393,20 @@ void main() {
     float focal = 2.05;
     float aspect = max(u_cam.w, 0.1);
     float sx = (rx * focal / aspect) + u_pan.x * 0.70 * dz;
-    float sy_ndc = (ry * focal) - (0.16 + u_pan.y * 0.70) * dz;
-    float z_ndc = (dz - 0.15) / 8.0 * 2.0 - 1.0;
+    float sy_ndc = (ry * focal) - (0.12 + u_pan.y * 0.70) * dz;
 
-    gl_Position = vec4(sx, sy_ndc, z_ndc * dz, max(dz, 0.12));
+    // Proper hyperbolic perspective depth (near=0.05, far=30.0) -> crisp 24-bit Z, zero flicker
+    float near_p = 0.05;
+    float far_p = 30.0;
+    float z_clip = ((far_p + near_p) * dz - 2.0 * far_p * near_p) / (far_p - near_p);
+
+    gl_Position = vec4(sx, sy_ndc, z_clip, max(dz, 0.02));
     v_h = h;
     v_v = uv.y;
     v_uv = uv;
+    v_skirt = skirt;
+    v_skirt_y = skirt_y;
+    v_front_edge = front_edge;
 }
 "#;
 
@@ -342,16 +418,45 @@ in float v_h;
 in float v_v;
 in float v_shade;
 in vec2 v_uv;
+in float v_skirt;
+in float v_skirt_y;
+in float v_front_edge;
 out vec4 o_col;
 void main() {
-    float fog = 1.0 - v_v * 0.62;
-    vec3 base = texture(u_lut, vec2(clamp(v_h * 1.15, 0.03, 1.0), 0.5)).rgb;
-    vec3 col = (base * v_shade + vec3(0.08, 0.06, 0.04) * v_h * v_shade) * fog;
-    if (u_wire > 0.5) {
-        // Subtle crisp ridge contour lines along time slices
-        float ridge = abs(fract(v_uv.y * 22.0 + 0.5) - 0.5);
-        float line = 1.0 - smoothstep(0.0, 0.06, ridge);
-        col = mix(col, (base + vec3(0.14)) * fog, line * 0.36);
+    float fog = 1.0 - v_v * 0.52;
+    vec3 base = texture(u_lut, vec2(clamp(v_h * 1.12, 0.04, 1.0), 0.5)).rgb;
+
+    vec3 col;
+    if (v_skirt > 0.5) {
+        // Side-fill wall: shaded vertical plinth gradient from dark base to lit palette top
+        float grad = mix(0.22, 0.78, pow(clamp(v_skirt_y, 0.0, 1.0), 0.75));
+        col = base * grad * v_shade * fog;
+
+        // Highlighted crease right along the top fill edge where skirt meets surface
+        float crease_w = max(fwidth(v_skirt_y) * 1.8, 0.045);
+        float crease = smoothstep(1.0 - crease_w * 2.2, 1.0 - crease_w * 0.25, v_skirt_y);
+        vec3 rim_col = mix(base * 1.45 + vec3(0.20, 0.24, 0.30), vec3(0.55, 0.92, 1.0), v_front_edge * 0.45);
+        col = mix(col, rim_col * (0.65 + 0.35 * fog), crease * (0.72 + 0.25 * v_front_edge));
+    } else {
+        // Top surface with subtle rim highlight along all 4 outer crease borders
+        col = (base * v_shade + vec3(0.06, 0.05, 0.04) * v_h * v_shade) * fog;
+
+        float bx = min(v_uv.x, 1.0 - v_uv.x);
+        float by = min(v_uv.y, 1.0 - v_uv.y);
+        float wx_e = max(fwidth(v_uv.x) * 1.6, 0.004);
+        float wy_e = max(fwidth(v_uv.y) * 1.6, 0.004);
+        float border = max(1.0 - smoothstep(0.0, wx_e, bx), 1.0 - smoothstep(0.0, wy_e, by));
+        float front_boost = 1.0 - smoothstep(0.0, wy_e * 1.4, v_uv.y);
+        vec3 edge_col = mix(base * 1.40 + vec3(0.18, 0.22, 0.28), vec3(0.55, 0.92, 1.0), front_boost * 0.45);
+        col = mix(col, edge_col * (0.70 + 0.30 * fog), border * (0.65 + 0.30 * front_boost));
+
+        if (u_wire > 0.5) {
+            // Screen-space antialiased iso-height contours (zero moire, zero flicker)
+            float lvl = v_h * 8.0;
+            float d = abs(fract(lvl - 0.5) - 0.5) / max(fwidth(lvl), 1e-4);
+            float line = 1.0 - smoothstep(0.0, 1.35, d);
+            col = mix(col, (base + vec3(0.22)) * fog, line * 0.32);
+        }
     }
     o_col = vec4(col, 1.0);
 }
@@ -827,7 +932,7 @@ impl GlBackend {
             }
             let focal = 2.05;
             let ndc_x = (rx * focal / aspect) / dz + cam.pan_x * 0.70;
-            let ndc_y = (ry * focal) / dz - (0.16 + cam.pan_y * 0.70);
+            let ndc_y = (ry * focal) / dz - (0.12 + cam.pan_y * 0.70);
             let sx = r.x + (ndc_x * 0.5 + 0.5) * r.w;
             let sy_scr = r.y + (0.5 - ndc_y * 0.5) * r.h;
             Some(Vec2::new(sx, sy_scr))
@@ -854,11 +959,14 @@ impl GlBackend {
         }
         self.flush_batch();
 
-        // Render GPU-generated heightfield mesh (zero VBO, pure gl_VertexID + hardware Z-buffer)
+        // Render GPU-generated closed heightfield mesh (top + 4 side-fill skirts, single draw call)
         let (gx_raw, gz_raw) = cam.mesh_res.unwrap_or((desc.grid_x, desc.grid_z));
         let gx = gx_raw.clamp(24, 224);
         let gz = gz_raw.clamp(16, 128);
-        let vert_count = ((gx - 1) * (gz - 1) * 6) as GLsizei;
+        let cx = gx - 1;
+        let cz = gz - 1;
+        let total_quads = cx * cz + 2 * cx + 2 * cz;
+        let vert_count = (total_quads * 6) as GLsizei;
         let lut = self.lut_textures[palette_index(cam.palette)];
 
         let vx = r.x.round() as GLint;

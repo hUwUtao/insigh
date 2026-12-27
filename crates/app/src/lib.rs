@@ -140,7 +140,7 @@ impl Default for UiState {
             target: 0,         // EBU -23
             chart_smooth: 2,   // Silky
             mesh_quality: 2,   // High
-            flags: 0b011,      // wireframe + grid ON
+            flags: 0b010,      // grid ON, wireframe OFF (solid + crease highlight)
             yaw: -0.55,
             pitch: 0.48,
             distance: 1.72,
@@ -236,6 +236,8 @@ pub struct SharedHub {
     pub story: Arc<std::sync::Mutex<StoryStore>>,
     /// Lock-free signal from audio thread when host channel count changes (0 = unchanged).
     pub requested_channels: Arc<AtomicUsize>,
+    /// Lock-free signal from audio thread on transport stop -> play transition to reset LUFS-I & take.
+    pub reset_requested: Arc<AtomicBool>,
     /// Audio-thread ring drop counter.
     pub dropped_samples: AtomicU64,
 }
@@ -253,6 +255,7 @@ pub struct Insigh {
     sample_rate: f64,
     channels: usize,
     layout: ChannelLayout,
+    was_playing: bool,
     audio_tx: Producer<f32>,
     interleave_buf: Vec<f32>,
     offline_analyzer: Analyzer,
@@ -280,6 +283,7 @@ impl Insigh {
         mut cmd_rx: Consumer<WorkerCmd>,
         story: Arc<std::sync::Mutex<StoryStore>>,
         requested_channels: Arc<AtomicUsize>,
+        reset_requested: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
     ) -> JoinHandle<()> {
         thread::Builder::new()
@@ -305,6 +309,14 @@ impl Insigh {
                 let mut wave_batch = Vec::<WavePeak>::with_capacity(320);
 
                 while !stop.load(Ordering::Acquire) {
+                    // Check lock-free transport stop -> play reset signal
+                    if reset_requested.swap(false, Ordering::AcqRel) {
+                        analyzer.reset_integrated();
+                        if let Ok(mut st) = story.lock() {
+                            st.reset(cur_sr, cur_ch);
+                        }
+                    }
+
                     // Check lock-free audio-thread channel-count change signal
                     let req_ch = requested_channels.swap(0, Ordering::AcqRel);
                     if req_ch > 0 && req_ch != cur_ch {
@@ -332,14 +344,19 @@ impl Insigh {
                                 channels: ch,
                                 layout: lay,
                             } => {
-                                cur_sr = sr.max(8_000.0);
-                                cur_ch = ch.clamp(1, insigh_dsp::MAX_CHANNELS);
-                                cur_layout = lay.reconcile(cur_ch);
-                                while audio_rx.pop_slice(&mut chunk) > 0 {}
-                                chunk.resize(4096 * cur_ch, 0.0);
-                                analyzer.reprepare(cur_sr, cur_ch, cur_layout);
-                                if let Ok(mut st) = story.lock() {
-                                    st.reset(cur_sr, cur_ch);
+                                let new_sr = sr.max(8_000.0);
+                                let new_ch = ch.clamp(1, insigh_dsp::MAX_CHANNELS);
+                                let new_layout = lay.reconcile(new_ch);
+                                if (new_sr - cur_sr).abs() > 1.0 || new_ch != cur_ch || new_layout != cur_layout {
+                                    cur_sr = new_sr;
+                                    cur_ch = new_ch;
+                                    cur_layout = new_layout;
+                                    while audio_rx.pop_slice(&mut chunk) > 0 {}
+                                    chunk.resize(4096 * cur_ch, 0.0);
+                                    analyzer.reprepare(cur_sr, cur_ch, cur_layout);
+                                    if let Ok(mut st) = story.lock() {
+                                        st.reset(cur_sr, cur_ch);
+                                    }
                                 }
                             }
                             WorkerCmd::SetLayout(l) => {
@@ -486,6 +503,7 @@ impl Default for Insigh {
             sample_rate: 48_000.0,
             channels: 2,
             layout: ChannelLayout::Stereo,
+            was_playing: false,
             audio_tx,
             interleave_buf: Vec::new(),
             offline_analyzer: Analyzer::new(),
@@ -504,6 +522,7 @@ impl Default for Insigh {
                 ui_state: std::sync::Mutex::new(UiState::default()),
                 story: Arc::new(std::sync::Mutex::new(StoryStore::new())),
                 requested_channels: Arc::new(AtomicUsize::new(0)),
+                reset_requested: Arc::new(AtomicBool::new(false)),
                 dropped_samples: AtomicU64::new(0),
             }),
         }
@@ -562,6 +581,7 @@ impl PluginLogic for Insigh {
 
         let story = Arc::new(std::sync::Mutex::new(StoryStore::new()));
         let requested_channels = Arc::new(AtomicUsize::new(0));
+        let reset_requested = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let worker = Self::spawn_worker(
             48_000.0,
@@ -575,6 +595,7 @@ impl PluginLogic for Insigh {
             cmd_rx,
             Arc::clone(&story),
             Arc::clone(&requested_channels),
+            Arc::clone(&reset_requested),
             Arc::clone(&stop),
         );
 
@@ -587,6 +608,7 @@ impl PluginLogic for Insigh {
             ui_state: std::sync::Mutex::new(UiState::default()),
             story,
             requested_channels,
+            reset_requested,
             dropped_samples: AtomicU64::new(0),
         });
         register_hub(params as *const InsighParams as usize, Arc::clone(&hub));
@@ -598,6 +620,7 @@ impl PluginLogic for Insigh {
             sample_rate: 48_000.0,
             channels: 2,
             layout: ChannelLayout::Stereo,
+            was_playing: false,
             audio_tx,
             interleave_buf: vec![0.0; 4096 * 16],
             offline_analyzer,
@@ -716,6 +739,14 @@ impl PluginLogic for Insigh {
                 .offline_analyzer
                 .reprepare(state.sample_rate, num_ch, state.layout);
         }
+
+        // Reset integrated loudness & story take on transport stop -> play transition (lock-free).
+        let is_playing = context.transport.playing;
+        if is_playing && !state.was_playing {
+            state.hub.reset_requested.store(true, Ordering::Release);
+            state.offline_analyzer.reset_integrated();
+        }
+        state.was_playing = is_playing;
 
         // 1. Bit-exact passthrough (no-op when buffer is in-place).
         let out_ch = buffer.num_output_channels();

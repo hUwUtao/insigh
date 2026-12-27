@@ -121,14 +121,29 @@ fn bin_to_energy(bin: usize) -> f64 {
     10.0_f64.powf((lufs - OFFSET_DB) / 10.0)
 }
 
+/// Per-100ms block summary emitted when a BS.1770 sub-block commits.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LoudnessBlockEvent {
+    /// 0-based index of this 100 ms block since prepare/reset.
+    pub block_idx: u64,
+    /// Updated loudness metrics snapshot.
+    pub metrics: LoudnessMetrics,
+    /// L/R K-weighted loudness balance in dB (`+` = right louder, `-` = left louder).
+    pub balance_db: f32,
+    /// Loudness lost when folded to mono (`stereo_lufs - mono_lufs`) in LU.
+    pub mono_loss_lu: f32,
+}
+
 /// Multi-channel EBU R128 loudness meter.
 pub struct LoudnessMeter {
     filter: KWeightFilter,
+    mono_filter: KWeightFilter,
     layout: ChannelLayout,
     weights: [f64; MAX_CHANNELS],
     samples_per_block: usize, // 100 ms in frames
     block_frame_count: usize,
     cur_block_sq: [f64; MAX_CHANNELS],
+    cur_mono_sq: f64,
 
     /// Circular history of last 30 100 ms weighted mean-square energies (3 s).
     ring_100ms: [f64; 30],
@@ -154,11 +169,13 @@ impl LoudnessMeter {
         let layout = ChannelLayout::Stereo;
         Self {
             filter: KWeightFilter::new(),
+            mono_filter: KWeightFilter::new(),
             layout,
             weights: layout.bs1770_weights(),
             samples_per_block: 4800,
             block_frame_count: 0,
             cur_block_sq: [0.0; MAX_CHANNELS],
+            cur_mono_sq: 0.0,
             ring_100ms: [0.0; 30],
             ring_pos: 0,
             blocks_seen: 0,
@@ -175,6 +192,7 @@ impl LoudnessMeter {
     /// Configure sample rate and channel layout, clearing all accumulated state.
     pub fn prepare(&mut self, sample_rate: f64, layout: ChannelLayout) {
         self.filter.prepare(sample_rate);
+        self.mono_filter.prepare(sample_rate);
         self.layout = layout;
         self.weights = layout.bs1770_weights();
         self.samples_per_block = (sample_rate * 0.1).round().max(1.0) as usize;
@@ -190,8 +208,10 @@ impl LoudnessMeter {
     /// Reset all accumulated loudness history and metrics.
     pub fn reset(&mut self) {
         self.filter.reset();
+        self.mono_filter.reset();
         self.block_frame_count = 0;
         self.cur_block_sq = [0.0; MAX_CHANNELS];
+        self.cur_mono_sq = 0.0;
         self.ring_100ms = [0.0; 30];
         self.ring_pos = 0;
         self.blocks_seen = 0;
@@ -204,28 +224,71 @@ impl LoudnessMeter {
         self.metrics = LoudnessMetrics::default();
     }
 
-    /// Feed interleaved samples (zero allocations).
-    pub fn process_interleaved(&mut self, samples: &[f32], channels: usize) {
-        let ch = channels.min(MAX_CHANNELS);
-        let frames = samples.len() / channels;
-        for f in 0..frames {
-            let base = f * channels;
-            for c in 0..ch {
-                if self.weights[c] == 0.0 {
-                    continue;
-                }
-                let y = self.filter.process_sample(c, samples[base + c] as f64);
-                self.cur_block_sq[c] += y * y;
+    /// Feed a single interleaved frame (`frame.len() >= channels`).
+    /// Returns `Some(LoudnessBlockEvent)` whenever a 100 ms sub-block commits.
+    #[inline]
+    pub fn process_frame(&mut self, frame: &[f32]) -> Option<LoudnessBlockEvent> {
+        let ch = frame.len().min(MAX_CHANNELS);
+        for c in 0..ch {
+            if self.weights[c] == 0.0 {
+                continue;
             }
-            self.block_frame_count += 1;
-            if self.block_frame_count >= self.samples_per_block {
-                self.commit_100ms_block(ch);
-            }
+            let y = self.filter.process_sample(c, frame[c] as f64);
+            self.cur_block_sq[c] += y * y;
+        }
+        // Track mono-fold K-weighted energy on L/R pair (or W±Y for Ambisonics)
+        let (l_idx, r_idx) = self.layout.stereo_pair();
+        if ch >= 2 && l_idx < ch && r_idx < ch && l_idx != r_idx {
+            let (l, r) = if self.layout.is_ambisonics() {
+                let w = frame[0] as f64;
+                let y = frame[1] as f64;
+                const INV: f64 = std::f64::consts::FRAC_1_SQRT_2;
+                ((w + y) * INV, (w - y) * INV)
+            } else {
+                (frame[l_idx] as f64, frame[r_idx] as f64)
+            };
+            let mono_in = 0.5 * (l + r);
+            let ym = self.mono_filter.process_sample(0, mono_in);
+            // Mono played back on 2 speakers has energy 2 * ym^2 vs stereo yl^2 + yr^2
+            self.cur_mono_sq += 2.0 * ym * ym;
+        }
+        self.block_frame_count += 1;
+        if self.block_frame_count >= self.samples_per_block {
+            Some(self.commit_100ms_block(ch))
+        } else {
+            None
         }
     }
 
-    fn commit_100ms_block(&mut self, ch: usize) {
+    /// Feed interleaved samples (zero allocations).
+    pub fn process_interleaved(&mut self, samples: &[f32], channels: usize) {
+        let frames = samples.len() / channels;
+        for f in 0..frames {
+            let base = f * channels;
+            let _ = self.process_frame(&samples[base..base + channels]);
+        }
+    }
+
+    fn commit_100ms_block(&mut self, ch: usize) -> LoudnessBlockEvent {
         let inv = 1.0 / (self.block_frame_count as f64);
+        let (l_idx, r_idx) = self.layout.stereo_pair();
+        let l_energy = if l_idx < ch { self.cur_block_sq[l_idx] * inv } else { 0.0 };
+        let r_energy = if r_idx < ch { self.cur_block_sq[r_idx] * inv } else { 0.0 };
+        let mono_energy = self.cur_mono_sq * inv;
+        self.cur_mono_sq = 0.0;
+
+        let balance_db = if l_energy > 1e-14 && r_energy > 1e-14 && l_idx != r_idx {
+            (10.0 * (r_energy / l_energy).log10()).clamp(-24.0, 24.0) as f32
+        } else {
+            0.0
+        };
+        let stereo_pair_energy = l_energy + r_energy;
+        let mono_loss_lu = if stereo_pair_energy > 1e-14 && mono_energy > 1e-16 && l_idx != r_idx {
+            (10.0 * (stereo_pair_energy / mono_energy).log10()).clamp(-6.0, 24.0) as f32
+        } else {
+            0.0
+        };
+
         let mut weighted_energy = 0.0f64;
         for c in 0..ch {
             weighted_energy += self.weights[c] * (self.cur_block_sq[c] * inv);
@@ -235,47 +298,66 @@ impl LoudnessMeter {
 
         self.ring_100ms[self.ring_pos] = weighted_energy;
         self.ring_pos = (self.ring_pos + 1) % 30;
+        let block_idx = self.blocks_seen as u64;
         self.blocks_seen += 1;
 
-        // Momentary (400 ms = 4 x 100 ms blocks)
-        if self.blocks_seen >= 4 {
+        // Momentary (400 ms = 4 x 100 ms blocks; warm-up over available blocks for immediate live display)
+        let m_win = self.blocks_seen.min(4);
+        {
             let mut m_sum = 0.0;
-            for i in 1..=4 {
+            for i in 1..=m_win {
                 let idx = (self.ring_pos + 30 - i) % 30;
                 m_sum += self.ring_100ms[idx];
             }
-            let m_energy = m_sum * 0.25;
+            let m_energy = m_sum / (m_win as f64);
             let m_lufs = energy_to_lufs(m_energy);
             self.metrics.momentary_lufs = m_lufs as f32;
-            if (m_lufs as f32) > self.metrics.momentary_max_lufs {
-                self.metrics.momentary_max_lufs = m_lufs as f32;
-            }
-            if m_lufs >= ABS_GATE_LUFS {
-                if let Some(bin) = lufs_to_bin(m_lufs) {
-                    self.hist_m[bin] += 1;
-                    self.total_m_count += 1;
-                    self.sum_m_energy += m_energy;
-                    self.recompute_integrated();
+            if self.blocks_seen >= 4 {
+                if (m_lufs as f32) > self.metrics.momentary_max_lufs {
+                    self.metrics.momentary_max_lufs = m_lufs as f32;
+                }
+                if m_lufs >= ABS_GATE_LUFS {
+                    if let Some(bin) = lufs_to_bin(m_lufs) {
+                        self.hist_m[bin] += 1;
+                        self.total_m_count += 1;
+                        self.sum_m_energy += m_energy;
+                        self.recompute_integrated();
+                    }
                 }
             }
         }
 
-        // Short-term (3 s = 30 x 100 ms blocks)
-        if self.blocks_seen >= 30 {
-            let s_energy: f64 = self.ring_100ms.iter().sum::<f64>() / 30.0;
+        // Short-term (3 s = 30 x 100 ms blocks; warm-up over available blocks for immediate live display)
+        let s_win = self.blocks_seen.min(30);
+        {
+            let mut s_sum = 0.0;
+            for i in 1..=s_win {
+                let idx = (self.ring_pos + 30 - i) % 30;
+                s_sum += self.ring_100ms[idx];
+            }
+            let s_energy = s_sum / (s_win as f64);
             let s_lufs = energy_to_lufs(s_energy);
             self.metrics.short_term_lufs = s_lufs as f32;
-            if (s_lufs as f32) > self.metrics.short_term_max_lufs {
-                self.metrics.short_term_max_lufs = s_lufs as f32;
-            }
-            if s_lufs >= ABS_GATE_LUFS {
-                if let Some(bin) = lufs_to_bin(s_lufs) {
-                    self.hist_s[bin] += 1;
-                    self.total_s_count += 1;
-                    self.sum_s_energy += s_energy;
-                    self.recompute_lra();
+            if self.blocks_seen >= 30 {
+                if (s_lufs as f32) > self.metrics.short_term_max_lufs {
+                    self.metrics.short_term_max_lufs = s_lufs as f32;
+                }
+                if s_lufs >= ABS_GATE_LUFS {
+                    if let Some(bin) = lufs_to_bin(s_lufs) {
+                        self.hist_s[bin] += 1;
+                        self.total_s_count += 1;
+                        self.sum_s_energy += s_energy;
+                        self.recompute_lra();
+                    }
                 }
             }
+        }
+
+        LoudnessBlockEvent {
+            block_idx,
+            metrics: self.metrics,
+            balance_db,
+            mono_loss_lu,
         }
     }
 

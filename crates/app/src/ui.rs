@@ -6,6 +6,7 @@
 //! - Scalable 3D mesh quality (Low / Med / High / Ultra) with full orbit/pan/zoom navigation
 //! - Collapsed configuration popover (`[CFG]`) keeping the surface clutter-free
 
+use crate::story_ui::StoryViewState;
 use insigh_dsp::{
     AnalysisMode, AnalysisSnapshot, ChannelLayout, DecayRate, FftSize, FreqScale, LoudnessTarget,
     SpectrumFrame, SpectrogramRow, TransformMode, VecPoint, WindowKind,
@@ -14,6 +15,7 @@ use insigh_gfx::{
     App, Camera3D, Color, Draw, Gpu, HeightfieldId, MouseButton, Palette, Rect, RingTexFormat,
     RingTexId, Vec2,
 };
+use insigh_lint::{DeliveryProfile, LintProfile, ReferenceProfile};
 use std::collections::VecDeque;
 use truce::prelude::{Editor, PluginContext};
 
@@ -28,6 +30,8 @@ pub enum ViewTab {
     Both,
     /// Solid, directional-shaded, z-buffered 3D heightfield mesh.
     Spectrogram3D,
+    /// Linear rolling timeline + 20-rule mastering sound linter + story narrative.
+    Story,
 }
 
 /// Scalable 3D mesh quality presets.
@@ -168,6 +172,14 @@ pub struct AnalyzerView {
     pub paused: bool,
     /// Total dropped samples reported by the audio ring.
     pub dropped_samples: u64,
+    /// STORY tab cached timeline, lint report, and view controls.
+    pub story_view: StoryViewState,
+    /// Pending lint profile change to forward to the worker.
+    pub pending_lint_profile: Option<LintProfile>,
+    /// Pending JSON report export request for the worker.
+    pub pending_export: bool,
+    /// Pending take reset request for the worker.
+    pub pending_reset: bool,
     /// Ring texture handle for 2D/3D spectrogram.
     spec_tex: Option<RingTexId>,
     /// Heightfield mesh handle backed by `spec_tex`.
@@ -221,6 +233,10 @@ impl AnalyzerView {
             config_open: false,
             paused: false,
             dropped_samples: 0,
+            story_view: StoryViewState::new(),
+            pending_lint_profile: None,
+            pending_export: false,
+            pending_reset: false,
             spec_tex: None,
             spec_hf: None,
             smooth_bins: Vec::with_capacity(512),
@@ -279,6 +295,7 @@ impl AnalyzerView {
                 ViewTab::Spectrogram2D => 1,
                 ViewTab::Both => 2,
                 ViewTab::Spectrogram3D => 3,
+                ViewTab::Story => 4,
             },
             transform_mode: match self.transform_mode {
                 TransformMode::Fft => 0,
@@ -343,6 +360,8 @@ impl AnalyzerView {
             pitch: self.camera.pitch,
             distance: self.camera.distance,
             height_scale: self.camera.height_scale,
+            delivery_profile: self.story_view.profile.delivery.to_u8(),
+            reference_profile: self.story_view.profile.reference.to_u8(),
         }
     }
 
@@ -352,7 +371,12 @@ impl AnalyzerView {
             1 => ViewTab::Spectrogram2D,
             2 => ViewTab::Both,
             3 => ViewTab::Spectrogram3D,
+            4 => ViewTab::Story,
             _ => ViewTab::Spectrum,
+        };
+        self.story_view.profile = LintProfile {
+            delivery: DeliveryProfile::from_u8(st.delivery_profile),
+            reference: ReferenceProfile::from_u8(st.reference_profile),
         };
         self.transform_mode = match st.transform_mode {
             1 => TransformMode::Cqt,
@@ -421,10 +445,10 @@ impl AnalyzerView {
             self.camera.yaw = st.yaw;
         }
         if st.pitch.is_finite() {
-            self.camera.pitch = st.pitch.clamp(-0.30, 1.55);
+            self.camera.pitch = st.pitch.clamp(-1.52, 1.56);
         }
         if st.distance.is_finite() {
-            self.camera.distance = st.distance.clamp(0.65, 5.0);
+            self.camera.distance = st.distance.clamp(0.25, 12.0);
         }
         if st.height_scale.is_finite() {
             self.camera.height_scale = st.height_scale.clamp(0.20, 1.20);
@@ -605,6 +629,7 @@ impl App for AnalyzerView {
         let t_2d = Rect::new(118.0, tab_y, 38.0, tab_h);
         let t_both = Rect::new(160.0, tab_y, 52.0, tab_h);
         let t_3d = Rect::new(216.0, tab_y, 38.0, tab_h);
+        let t_story = Rect::new(258.0, tab_y, 56.0, tab_h);
         if d.tab(t_spec, "SPEC", self.tab == ViewTab::Spectrum) {
             self.tab = ViewTab::Spectrum;
         }
@@ -616,6 +641,9 @@ impl App for AnalyzerView {
         }
         if d.tab(t_3d, "3D", self.tab == ViewTab::Spectrogram3D) {
             self.tab = ViewTab::Spectrogram3D;
+        }
+        if d.tab(t_story, "STORY", self.tab == ViewTab::Story) {
+            self.tab = ViewTab::Story;
         }
 
         // Subtle status info + collapsed config toggle on the right
@@ -954,9 +982,10 @@ impl App for AnalyzerView {
                 }
             }
             ViewTab::Spectrogram3D => {
-                // Capture drags starting inside the plot (keep active even outside plot edges).
+                // Capture drags starting inside the plot (excluding the top-left floating nav bar).
+                let nav_bar = Rect::new(plot.x + 4.0, plot.y + 4.0, 300.0, 24.0);
                 let in_plot = plot.contains(d.mouse());
-                if in_plot && d.input.left_pressed {
+                if in_plot && !nav_bar.contains(d.mouse()) && d.input.left_pressed {
                     self.orbiting_3d = true;
                 }
                 if !d.is_mouse_down(MouseButton::Left) {
@@ -973,16 +1002,18 @@ impl App for AnalyzerView {
 
                 let delta = d.input.delta();
                 if self.orbiting_3d {
-                    self.camera.yaw += delta.x * 0.008;
-                    // Drag up -> view rises over the top; drag down -> lowers toward horizon.
-                    self.camera.pitch = (self.camera.pitch - delta.y * 0.008).clamp(-0.30, 1.55);
+                    // Unrestricted 360° yaw + full hemisphere pitch (including looking from underneath)
+                    self.camera.yaw += delta.x * 0.0085;
+                    self.camera.pitch = (self.camera.pitch - delta.y * 0.0085).clamp(-1.52, 1.56);
                 } else if self.panning_3d {
-                    self.camera.pan_x = (self.camera.pan_x + delta.x * 0.0035).clamp(-2.0, 2.0);
-                    self.camera.pan_y = (self.camera.pan_y + delta.y * 0.0035).clamp(-2.0, 2.0);
+                    let pan_scale = 0.0022 * self.camera.distance.max(0.45);
+                    self.camera.pan_x = (self.camera.pan_x + delta.x * pan_scale).clamp(-6.0, 6.0);
+                    self.camera.pan_y = (self.camera.pan_y + delta.y * pan_scale).clamp(-6.0, 6.0);
                 }
                 if in_plot && d.input.wheel != 0.0 {
+                    // Smooth exponential zoom across wide range [0.25 .. 12.0]
                     self.camera.distance =
-                        (self.camera.distance - d.input.wheel * 0.14).clamp(0.65, 5.0);
+                        (self.camera.distance * 0.88_f32.powf(d.input.wheel)).clamp(0.25, 12.0);
                 }
                 self.camera.mesh_res = Some(self.mesh_quality.resolution());
                 self.camera.palette = self.palette;
@@ -1041,12 +1072,43 @@ impl App for AnalyzerView {
                 );
                 d.draw_text(&hint, plot.x + 8.0, plot.y + plot.h - 14.0, 8.0, Color::rgba(150, 160, 178, 170));
             }
+            ViewTab::Story => {
+                let act = self.story_view.draw_main(d, plot, self.paused, self.palette);
+                if let Some(p) = act.profile_changed {
+                    self.pending_lint_profile = Some(p);
+                }
+                if act.export_json {
+                    self.pending_export = true;
+                }
+                if act.reset_take {
+                    self.clear_history();
+                    self.pending_reset = true;
+                }
+            }
         }
 
         // --- Compact Right Rail (flat sections separated by 1px hairlines) ---
         let rx = main_w + 1.0;
         let pad = 10.0;
         let rw = rail_w - 2.0 * pad;
+
+        if self.tab == ViewTab::Story {
+            self.vec_pts.clear();
+            for p in &self.vectorscope {
+                self.vec_pts.push(Vec2::new(p.x, p.y));
+            }
+            self.story_view.draw_rail(
+                d,
+                rx,
+                body_y,
+                rw,
+                w,
+                h,
+                hairline,
+                &self.snapshot,
+                &self.vec_pts,
+            );
+        } else {
 
         // Section 1: Loudness numbers + sparkline
         let mut y = body_y + 8.0;
@@ -1183,11 +1245,12 @@ impl App for AnalyzerView {
             format!("CORR{:+.2} W{:2.0}%", corr, self.snapshot.stereo.width * 100.0)
         };
         d.draw_text(&vs_tag, corr_bar.x, corr_bar.y + 11.0, 8.0, Color::MUTED);
+        } // end non-Story right rail
 
         // --- Collapsible Configuration Popover (closed by default) ---
         if self.config_open {
-            let pop_w = 204.0;
-            let pop_h = 358.0;
+            let pop_w = 216.0;
+            let pop_h = 424.0;
             let pop = Rect::new(w - pop_w - 8.0, top_h + 6.0, pop_w, pop_h);
             d.draw_rectangle_rec(pop, Color::rgba(20, 22, 30, 246));
             d.draw_rectangle_lines(pop, 1.0, self.palette.accent());
@@ -1277,7 +1340,31 @@ impl App for AnalyzerView {
             }
             if d.button(Rect::new(lx + half + 4.0, cy, half, 19.0), "RESET") {
                 self.clear_history();
+                self.pending_reset = true;
                 self.camera.preset_iso();
+            }
+            cy += 22.0;
+
+            if d.button(
+                Rect::new(lx, cy, bw, 19.0),
+                &format!("DLV: {}", self.story_view.profile.delivery.label()),
+            ) {
+                self.story_view.profile.delivery = self.story_view.profile.delivery.next();
+                self.pending_lint_profile = Some(self.story_view.profile);
+            }
+            cy += 22.0;
+
+            if d.button(
+                Rect::new(lx, cy, bw, 19.0),
+                &format!("REF: {}", self.story_view.profile.reference.label()),
+            ) {
+                self.story_view.profile.reference = self.story_view.profile.reference.next();
+                self.pending_lint_profile = Some(self.story_view.profile);
+            }
+            cy += 22.0;
+
+            if d.button(Rect::new(lx, cy, bw, 19.0), "EXPORT JSON REPORT") {
+                self.pending_export = true;
             }
             cy += 24.0;
 

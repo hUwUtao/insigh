@@ -4,26 +4,45 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  linux:
+  test-linux:
+    name: Test & Harness (Linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test -p insigh-rt -p insigh-dsp -p insigh-gfx
-      - run: cargo run --release -p insigh-harness -- --tab spectrum --layout stereo --png spectrum.png
-      - run: cargo run --release -p insigh-harness -- --tab 2d --layout 8.1 --png spec2d_81.png
-      - run: cargo run --release -p insigh-harness -- --tab 3d --layout foa --png spec3d_foa.png
+      - uses: Swatinem/rust-cache@v2
+      - name: Install X11/OpenGL dev libs
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libx11-dev libgl-dev
+      - name: Run unit & live-worker tests
+        run: cargo test -p insigh-rt -p insigh-dsp -p insigh-lint -p insigh
+      - name: Render headless verification screenshots
+        run: |
+          cargo run --release -p insigh-harness -- --tab spectrum --layout stereo --png spectrum.png
+          cargo run --release -p insigh-harness -- --tab 2d --layout 8.1 --png spec2d_81.png
+          cargo run --release -p insigh-harness -- --tab 3d --layout foa --png spec3d_foa.png
+          cargo run --release -p insigh-harness -- --tab story --scenario song --seconds 24 --png story_song.png --json story_song.json
       - uses: actions/upload-artifact@v4
         with:
           name: linux-screenshots
-          path: "*.png"
+          path: |
+            *.png
+            story_song.json
 
-  windows:
+  check-windows:
+    name: Test & Check (Windows)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release -p insigh --features clap,vst3
-      - run: cargo xtask size
+      - uses: Swatinem/rust-cache@v2
+      - name: Run core tests
+        run: cargo test -p insigh-rt -p insigh-dsp -p insigh-lint
+      - name: Check Windows CLAP + VST3
+        run: cargo check -p insigh --features clap,vst3
