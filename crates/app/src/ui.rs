@@ -1,0 +1,1301 @@
+//! Compact, flat, studio-grade Insight-style UI built on `insigh-gfx`.
+//!
+//! Features:
+//! - Minimal hairline layout (no heavy card-in-card borders)
+//! - Dominant primary view: Spline-smoothed Spectrum / 2D Spectrogram / Shaded 3D Mesh
+//! - Scalable 3D mesh quality (Low / Med / High / Ultra) with full orbit/pan/zoom navigation
+//! - Collapsed configuration popover (`[CFG]`) keeping the surface clutter-free
+
+use insigh_dsp::{
+    AnalysisMode, AnalysisSnapshot, ChannelLayout, DecayRate, FftSize, FreqScale, LoudnessTarget,
+    SpectrumFrame, SpectrogramRow, TransformMode, VecPoint, WindowKind,
+};
+use insigh_gfx::{
+    App, Camera3D, Color, Draw, Gpu, HeightfieldId, MouseButton, Palette, Rect, RingTexFormat,
+    RingTexId, Vec2,
+};
+use std::collections::VecDeque;
+use truce::prelude::{Editor, PluginContext};
+
+/// Active spectral view tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewTab {
+    /// Spline-smoothed log-frequency magnitude curve with peak hold.
+    Spectrum,
+    /// Scrolling bilinear-filtered 2D ring-texture spectrogram.
+    Spectrogram2D,
+    /// Combined spectrum + spectral stream (showcqt-style) sharing one aligned frequency axis.
+    Both,
+    /// Solid, directional-shaded, z-buffered 3D heightfield mesh.
+    Spectrogram3D,
+}
+
+/// Scalable 3D mesh quality presets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MeshQuality {
+    /// 48 x 28 grid (lightest).
+    Low,
+    /// 96 x 56 grid.
+    Med,
+    /// 144 x 80 grid (default).
+    #[default]
+    High,
+    /// 192 x 108 grid (finest detail).
+    Ultra,
+}
+
+impl MeshQuality {
+    /// Grid resolution `(x, z)`.
+    #[inline]
+    pub const fn resolution(self) -> (usize, usize) {
+        match self {
+            Self::Low => (48, 28),
+            Self::Med => (96, 56),
+            Self::High => (144, 80),
+            Self::Ultra => (192, 108),
+        }
+    }
+
+    /// Short display label.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Low => "LOW",
+            Self::Med => "MED",
+            Self::High => "HIGH",
+            Self::Ultra => "ULTRA",
+        }
+    }
+
+    /// Cycle to the next mesh quality level.
+    #[inline]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Low => Self::Med,
+            Self::Med => Self::High,
+            Self::High => Self::Ultra,
+            Self::Ultra => Self::Low,
+        }
+    }
+}
+
+/// Chart visual smoothing level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ChartSmooth {
+    /// Direct linear bins.
+    Fast,
+    /// Light Catmull-Rom spline interpolation.
+    Smooth,
+    /// Extra-smooth multi-pass curve + spline interpolation (default).
+    #[default]
+    Silky,
+}
+
+impl ChartSmooth {
+    /// Short display label.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "FAST",
+            Self::Smooth => "SMOOTH",
+            Self::Silky => "SILKY",
+        }
+    }
+
+    /// Cycle to the next smoothing preset.
+    #[inline]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Fast => Self::Smooth,
+            Self::Smooth => Self::Silky,
+            Self::Silky => Self::Fast,
+        }
+    }
+}
+
+/// Complete analyzer UI view implementing [`insigh_gfx::App`].
+pub struct AnalyzerView {
+    /// Latest scalar/meter snapshot.
+    pub snapshot: AnalysisSnapshot,
+    /// Latest spectrum curve.
+    pub spectrum: SpectrumFrame,
+    /// Latest vectorscope point cloud.
+    pub vectorscope: Vec<VecPoint>,
+    /// Short-term loudness history for the scrolling sparkline.
+    pub loudness_history: VecDeque<f32>,
+    /// Pending spectrogram rows to push into the ring texture on the next frame.
+    pub pending_rows: Vec<SpectrogramRow>,
+    /// Active loudness target preset.
+    pub target: LoudnessTarget,
+    /// Active spectral tab.
+    pub tab: ViewTab,
+    /// 3D orbit/pan/zoom camera.
+    pub camera: Camera3D,
+    /// 3D mesh quality preset.
+    pub mesh_quality: MeshQuality,
+    /// Chart curve smoothing mode.
+    pub chart_smooth: ChartSmooth,
+    /// Frequency axis scale (Log or Linear).
+    pub freq_scale: FreqScale,
+    /// Pending frequency scale change to forward to the audio worker.
+    pub pending_freq_scale: Option<FreqScale>,
+    /// Spectrum falloff / peak-hold decay rate.
+    pub decay_rate: DecayRate,
+    /// Pending decay rate change to forward to the audio worker.
+    pub pending_decay_rate: Option<DecayRate>,
+    /// FFT window function.
+    pub window_kind: WindowKind,
+    /// FFT bin size.
+    pub fft_size: FftSize,
+    /// Pending FFT config `(size, window)` change to forward to the audio worker.
+    pub pending_fft_config: Option<(FftSize, WindowKind)>,
+    /// Spectral analysis downmix mode (Mono / Mid / Side / Peak).
+    pub analysis_mode: AnalysisMode,
+    /// Pending analysis mode change to forward to the audio worker.
+    pub pending_analysis_mode: Option<AnalysisMode>,
+    /// Fourier / spectral transform algorithm (`STFT` / `CQT` / `PSD` / `HARM`).
+    pub transform_mode: TransformMode,
+    /// Pending transform mode change to forward to the audio worker.
+    pub pending_transform_mode: Option<TransformMode>,
+    /// Active visualization color palette.
+    pub palette: Palette,
+    /// Drag-capture flags so 3D orbit/pan stay smooth even outside the plot bounds.
+    orbiting_3d: bool,
+    panning_3d: bool,
+    /// Whether the collapsible configuration menu is open (defaults to `false`).
+    pub config_open: bool,
+    /// Whether display updates are paused.
+    pub paused: bool,
+    /// Total dropped samples reported by the audio ring.
+    pub dropped_samples: u64,
+    /// Ring texture handle for 2D/3D spectrogram.
+    spec_tex: Option<RingTexId>,
+    /// Heightfield mesh handle backed by `spec_tex`.
+    spec_hf: Option<HeightfieldId>,
+    /// Reusable smoothed bin buffer.
+    smooth_bins: Vec<f32>,
+    /// Reusable smoothed hold buffer.
+    smooth_hold: Vec<f32>,
+    /// Scratch buffer for curve points.
+    curve_pts: Vec<Vec2>,
+    /// Scratch buffer for spline-upsampled points.
+    spline_pts: Vec<Vec2>,
+    /// Scratch buffer for spline-upsampled amplitudes matching `spline_pts`.
+    spline_amps: Vec<f32>,
+    /// Scratch buffer for hold polyline points.
+    hold_pts: Vec<Vec2>,
+    /// Scratch buffer for vectorscope `Vec2` points.
+    vec_pts: Vec<Vec2>,
+}
+
+impl AnalyzerView {
+    /// Create a new analyzer view with compact defaults and collapsed config menu.
+    pub fn new() -> Self {
+        let mut camera = Camera3D::default();
+        camera.mesh_res = Some(MeshQuality::High.resolution());
+        Self {
+            snapshot: AnalysisSnapshot::default(),
+            spectrum: SpectrumFrame::default(),
+            vectorscope: Vec::with_capacity(2048),
+            loudness_history: VecDeque::with_capacity(200),
+            pending_rows: Vec::new(),
+            target: LoudnessTarget::Ebu23,
+            tab: ViewTab::Spectrum,
+            camera,
+            mesh_quality: MeshQuality::High,
+            chart_smooth: ChartSmooth::Silky,
+            freq_scale: FreqScale::Log,
+            pending_freq_scale: None,
+            decay_rate: DecayRate::Medium,
+            pending_decay_rate: None,
+            window_kind: WindowKind::Hann,
+            fft_size: FftSize::N4096,
+            pending_fft_config: None,
+            analysis_mode: AnalysisMode::Mono,
+            pending_analysis_mode: None,
+            transform_mode: TransformMode::Fft,
+            pending_transform_mode: None,
+            palette: Palette::Inferno,
+            orbiting_3d: false,
+            panning_3d: false,
+            config_open: false,
+            paused: false,
+            dropped_samples: 0,
+            spec_tex: None,
+            spec_hf: None,
+            smooth_bins: Vec::with_capacity(512),
+            smooth_hold: Vec::with_capacity(512),
+            curve_pts: Vec::with_capacity(512),
+            spline_pts: Vec::with_capacity(1024),
+            spline_amps: Vec::with_capacity(1024),
+            hold_pts: Vec::with_capacity(512),
+            vec_pts: Vec::with_capacity(2048),
+        }
+    }
+
+    /// Push a new snapshot and record short-term loudness into the history sparkline.
+    pub fn update_snapshot(&mut self, snap: AnalysisSnapshot) {
+        if self.paused {
+            return;
+        }
+        self.snapshot = snap;
+        let v = if snap.loudness.short_term_lufs.is_finite() {
+            snap.loudness.short_term_lufs
+        } else {
+            -60.0
+        };
+        if self.loudness_history.len() >= 200 {
+            self.loudness_history.pop_front();
+        }
+        self.loudness_history.push_back(v);
+    }
+
+    /// Reset integrated loudness history in the UI.
+    pub fn clear_history(&mut self) {
+        self.loudness_history.clear();
+    }
+
+    /// Set the 3D mesh quality and sync camera resolution override.
+    pub fn set_mesh_quality(&mut self, q: MeshQuality) {
+        self.mesh_quality = q;
+        self.camera.mesh_res = Some(q.resolution());
+    }
+
+    /// Snapshot current GUI & analysis preferences into a serializable [`crate::UiState`].
+    pub fn export_state(&self) -> crate::UiState {
+        let mut flags = 0u8;
+        if self.camera.show_wireframe {
+            flags |= 1 << 0;
+        }
+        if self.camera.show_grid {
+            flags |= 1 << 1;
+        }
+        if self.paused {
+            flags |= 1 << 2;
+        }
+        crate::UiState {
+            tab: match self.tab {
+                ViewTab::Spectrum => 0,
+                ViewTab::Spectrogram2D => 1,
+                ViewTab::Both => 2,
+                ViewTab::Spectrogram3D => 3,
+            },
+            transform_mode: match self.transform_mode {
+                TransformMode::Fft => 0,
+                TransformMode::Cqt => 1,
+                TransformMode::Psd => 2,
+                TransformMode::Harmonic => 3,
+            },
+            analysis_mode: match self.analysis_mode {
+                AnalysisMode::Mono => 0,
+                AnalysisMode::Mid => 1,
+                AnalysisMode::Side => 2,
+                AnalysisMode::Peak => 3,
+            },
+            window_kind: match self.window_kind {
+                WindowKind::Hann => 0,
+                WindowKind::Hamming => 1,
+                WindowKind::BlackmanHarris => 2,
+                WindowKind::FlatTop => 3,
+            },
+            fft_size: match self.fft_size {
+                FftSize::N2048 => 0,
+                FftSize::N4096 => 1,
+                FftSize::N8192 => 2,
+                FftSize::N16384 => 3,
+                FftSize::N32768 => 4,
+            },
+            freq_scale: match self.freq_scale {
+                FreqScale::Log => 0,
+                FreqScale::Linear => 1,
+            },
+            decay_rate: match self.decay_rate {
+                DecayRate::Fast => 0,
+                DecayRate::Medium => 1,
+                DecayRate::Slow => 2,
+                DecayRate::VerySlow => 3,
+            },
+            palette: match self.palette {
+                Palette::Inferno => 0,
+                Palette::Cyan => 1,
+                Palette::Viridis => 2,
+                Palette::Plasma => 3,
+                Palette::Mono => 4,
+            },
+            target: match self.target {
+                LoudnessTarget::Ebu23 => 0,
+                LoudnessTarget::Streaming14 => 1,
+                LoudnessTarget::Atsc24 => 2,
+            },
+            chart_smooth: match self.chart_smooth {
+                ChartSmooth::Fast => 0,
+                ChartSmooth::Smooth => 1,
+                ChartSmooth::Silky => 2,
+            },
+            mesh_quality: match self.mesh_quality {
+                MeshQuality::Low => 0,
+                MeshQuality::Med => 1,
+                MeshQuality::High => 2,
+                MeshQuality::Ultra => 3,
+            },
+            flags,
+            yaw: self.camera.yaw,
+            pitch: self.camera.pitch,
+            distance: self.camera.distance,
+            height_scale: self.camera.height_scale,
+        }
+    }
+
+    /// Restore GUI & analysis preferences from a saved [`crate::UiState`].
+    pub fn apply_state(&mut self, st: crate::UiState) {
+        self.tab = match st.tab {
+            1 => ViewTab::Spectrogram2D,
+            2 => ViewTab::Both,
+            3 => ViewTab::Spectrogram3D,
+            _ => ViewTab::Spectrum,
+        };
+        self.transform_mode = match st.transform_mode {
+            1 => TransformMode::Cqt,
+            2 => TransformMode::Psd,
+            3 => TransformMode::Harmonic,
+            _ => TransformMode::Fft,
+        };
+        self.analysis_mode = match st.analysis_mode {
+            1 => AnalysisMode::Mid,
+            2 => AnalysisMode::Side,
+            3 => AnalysisMode::Peak,
+            _ => AnalysisMode::Mono,
+        };
+        self.window_kind = match st.window_kind {
+            1 => WindowKind::Hamming,
+            2 => WindowKind::BlackmanHarris,
+            3 => WindowKind::FlatTop,
+            _ => WindowKind::Hann,
+        };
+        self.fft_size = match st.fft_size {
+            0 => FftSize::N2048,
+            2 => FftSize::N8192,
+            3 => FftSize::N16384,
+            4 => FftSize::N32768,
+            _ => FftSize::N4096,
+        };
+        self.freq_scale = if st.freq_scale == 1 {
+            FreqScale::Linear
+        } else {
+            FreqScale::Log
+        };
+        self.decay_rate = match st.decay_rate {
+            0 => DecayRate::Fast,
+            2 => DecayRate::Slow,
+            3 => DecayRate::VerySlow,
+            _ => DecayRate::Medium,
+        };
+        self.palette = match st.palette {
+            1 => Palette::Cyan,
+            2 => Palette::Viridis,
+            3 => Palette::Plasma,
+            4 => Palette::Mono,
+            _ => Palette::Inferno,
+        };
+        self.target = match st.target {
+            1 => LoudnessTarget::Streaming14,
+            2 => LoudnessTarget::Atsc24,
+            _ => LoudnessTarget::Ebu23,
+        };
+        self.chart_smooth = match st.chart_smooth {
+            0 => ChartSmooth::Fast,
+            1 => ChartSmooth::Smooth,
+            _ => ChartSmooth::Silky,
+        };
+        self.set_mesh_quality(match st.mesh_quality {
+            0 => MeshQuality::Low,
+            1 => MeshQuality::Med,
+            3 => MeshQuality::Ultra,
+            _ => MeshQuality::High,
+        });
+        self.camera.palette = self.palette;
+        self.camera.show_wireframe = (st.flags & (1 << 0)) != 0;
+        self.camera.show_grid = (st.flags & (1 << 1)) != 0;
+        self.paused = (st.flags & (1 << 2)) != 0;
+        if st.yaw.is_finite() {
+            self.camera.yaw = st.yaw;
+        }
+        if st.pitch.is_finite() {
+            self.camera.pitch = st.pitch.clamp(-0.30, 1.55);
+        }
+        if st.distance.is_finite() {
+            self.camera.distance = st.distance.clamp(0.65, 5.0);
+        }
+        if st.height_scale.is_finite() {
+            self.camera.height_scale = st.height_scale.clamp(0.20, 1.20);
+        }
+    }
+}
+
+impl Default for AnalyzerView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn fmt_db(v: f32) -> String {
+    if !v.is_finite() || v <= -120.0 {
+        "-inf".to_owned()
+    } else {
+        format!("{v:+5.1}")
+    }
+}
+
+fn db_to_norm(db: f32, floor: f32, ceil: f32) -> f32 {
+    if !db.is_finite() {
+        return 0.0;
+    }
+    ((db - floor) / (ceil - floor)).clamp(0.0, 1.0)
+}
+
+fn freq_to_norm(freq: f32, min_f: f32, max_f: f32, scale: FreqScale) -> f32 {
+    match scale {
+        FreqScale::Log => {
+            let lmin = min_f.ln();
+            let lmax = max_f.ln();
+            ((freq.max(min_f).ln() - lmin) / (lmax - lmin).max(1e-4)).clamp(0.0, 1.0)
+        }
+        FreqScale::Linear => ((freq - min_f) / (max_f - min_f).max(1.0)).clamp(0.0, 1.0),
+    }
+}
+
+fn norm_to_freq(u: f32, min_f: f32, max_f: f32, scale: FreqScale) -> f32 {
+    let t = u.clamp(0.0, 1.0);
+    match scale {
+        FreqScale::Log => (min_f.ln() + t * (max_f.ln() - min_f.ln())).exp(),
+        FreqScale::Linear => min_f + t * (max_f - min_f),
+    }
+}
+
+fn freq_to_note(freq: f32) -> String {
+    if !freq.is_finite() || freq < 16.0 {
+        return String::new();
+    }
+    const NAMES: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    let midi = 69.0 + 12.0 * (freq / 440.0).log2();
+    let nearest = midi.round() as i32;
+    let cents = ((midi - nearest as f32) * 100.0).round() as i32;
+    let note_idx = nearest.rem_euclid(12) as usize;
+    let octave = nearest.div_euclid(12) - 1;
+    format!("{}{} {:+03}c", NAMES[note_idx], octave, cents)
+}
+
+fn freq_ticks(scale: FreqScale, min_f: f32, max_f: f32) -> Vec<(f32, &'static str)> {
+    let raw: &[(f32, &str)] = match scale {
+        FreqScale::Log => &[
+            (20.0, "20"),
+            (50.0, "50"),
+            (100.0, "100"),
+            (200.0, "200"),
+            (500.0, "500"),
+            (1000.0, "1K"),
+            (2000.0, "2K"),
+            (5000.0, "5K"),
+            (10_000.0, "10K"),
+            (20_000.0, "20K"),
+        ],
+        FreqScale::Linear => &[
+            (20.0, "0"),
+            (4000.0, "4K"),
+            (8000.0, "8K"),
+            (12_000.0, "12K"),
+            (16_000.0, "16K"),
+            (20_000.0, "20K"),
+        ],
+    };
+    raw.iter()
+        .filter(|(f, _)| *f <= max_f * 1.01)
+        .map(|(f, lbl)| (freq_to_norm(*f, min_f, max_f, scale), *lbl))
+        .collect()
+}
+
+/// Apply Gaussian-like 3-tap visual smoothing passes to a curve.
+fn smooth_curve(src: &[f32], dst: &mut Vec<f32>, passes: usize) {
+    dst.clear();
+    dst.extend_from_slice(src);
+    if src.len() < 4 || passes == 0 {
+        return;
+    }
+    let mut tmp = vec![0.0f32; dst.len()];
+    for _ in 0..passes {
+        tmp[0] = dst[0];
+        let last = dst.len() - 1;
+        tmp[last] = dst[last];
+        for i in 1..last {
+            tmp[i] = 0.22 * dst[i - 1] + 0.56 * dst[i] + 0.22 * dst[i + 1];
+        }
+        dst.copy_from_slice(&tmp);
+    }
+}
+
+/// Upsample a polyline using Catmull-Rom cubic interpolation for extra-smooth charts.
+fn catmull_rom_upsample(src: &[Vec2], dst: &mut Vec<Vec2>, subdivisions: usize, min_y: f32, max_y: f32) {
+    dst.clear();
+    let n = src.len();
+    if n < 2 || subdivisions <= 1 {
+        dst.extend_from_slice(src);
+        return;
+    }
+    for i in 0..(n - 1) {
+        let p0 = src[i.saturating_sub(1)];
+        let p1 = src[i];
+        let p2 = src[i + 1];
+        let p3 = src[(i + 2).min(n - 1)];
+        for s in 0..subdivisions {
+            let t = s as f32 / subdivisions as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let x = 0.5
+                * ((2.0 * p1.x)
+                    + (-p0.x + p2.x) * t
+                    + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2
+                    + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3);
+            let y = 0.5
+                * ((2.0 * p1.y)
+                    + (-p0.y + p2.y) * t
+                    + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
+                    + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
+            dst.push(Vec2::new(x, y.clamp(min_y, max_y)));
+        }
+    }
+    dst.push(src[n - 1]);
+}
+
+impl App for AnalyzerView {
+    fn init(&mut self, gpu: &mut Gpu) {
+        let tex = gpu.ring_texture(1024, 160, RingTexFormat::R16Unorm);
+        let (gx, gz) = self.mesh_quality.resolution();
+        let hf = gpu.heightfield(tex, gx, gz);
+        self.spec_tex = Some(tex);
+        self.spec_hf = Some(hf);
+    }
+
+    fn frame(&mut self, d: &mut Draw) {
+        if let Some(tex) = self.spec_tex {
+            for row in self.pending_rows.drain(..) {
+                d.push_ring_row(tex, &row.data);
+            }
+        }
+
+        let w = d.width;
+        let h = d.height;
+        let hairline = Color::rgb(32, 36, 46);
+        let bar_bg = Color::rgb(16, 18, 23);
+
+        d.clear_background(Color::rgb(10, 11, 15));
+
+        // --- Slim unified top bar (26 px, no nested cards) ---
+        let top_h = 26.0;
+        d.draw_rectangle_rec(Rect::new(0.0, 0.0, w, top_h), bar_bg);
+        d.draw_line_ex(Vec2::new(0.0, top_h), Vec2::new(w, top_h), 1.0, hairline);
+
+        d.draw_text("INSIGH", 10.0, 9.0, 8.0, Color::CYAN);
+
+        // Inline view tabs directly in the top bar
+        let tab_y = 4.0;
+        let tab_h = 18.0;
+        let t_spec = Rect::new(62.0, tab_y, 52.0, tab_h);
+        let t_2d = Rect::new(118.0, tab_y, 38.0, tab_h);
+        let t_both = Rect::new(160.0, tab_y, 52.0, tab_h);
+        let t_3d = Rect::new(216.0, tab_y, 38.0, tab_h);
+        if d.tab(t_spec, "SPEC", self.tab == ViewTab::Spectrum) {
+            self.tab = ViewTab::Spectrum;
+        }
+        if d.tab(t_2d, "2D", self.tab == ViewTab::Spectrogram2D) {
+            self.tab = ViewTab::Spectrogram2D;
+        }
+        if d.tab(t_both, "BOTH", self.tab == ViewTab::Both) {
+            self.tab = ViewTab::Both;
+        }
+        if d.tab(t_3d, "3D", self.tab == ViewTab::Spectrogram3D) {
+            self.tab = ViewTab::Spectrogram3D;
+        }
+
+        // Subtle status info + collapsed config toggle on the right
+        let cfg_btn = Rect::new(w - 54.0, tab_y, 46.0, tab_h);
+        let status = format!(
+            "{} {}CH {}K 0L",
+            self.snapshot.layout.label(),
+            self.snapshot.channels,
+            (self.snapshot.sample_rate / 1000.0).round() as u32
+        );
+        d.draw_text(
+            &status,
+            cfg_btn.x - (status.len() as f32 * 6.0) - 12.0,
+            9.0,
+            8.0,
+            Color::MUTED,
+        );
+        if d.tab(cfg_btn, if self.config_open { "CFG-" } else { "CFG+" }, self.config_open) {
+            self.config_open = !self.config_open;
+        }
+
+        // --- Edge-to-edge split: dominant plot area | slim right rail ---
+        let body_y = top_h + 1.0;
+        let body_h = (h - body_y).max(160.0);
+        let rail_w = 224.0f32.min(w * 0.28);
+        let main_w = (w - rail_w - 1.0).max(320.0);
+
+        // Vertical hairline divider
+        d.draw_line_ex(Vec2::new(main_w, body_y), Vec2::new(main_w, h), 1.0, hairline);
+
+        let plot = Rect::new(0.0, body_y, main_w, body_h);
+
+        // --- Primary View ---
+        let min_f = self.spectrum.min_freq.max(20.0);
+        let max_f = self.spectrum.max_freq.max(1000.0);
+        let ticks = freq_ticks(self.freq_scale, min_f, max_f);
+
+        match self.tab {
+            ViewTab::Spectrum => {
+                // Horizontal dB grid + labels
+                for (i, db_lbl) in ["0", "-24", "-48", "-72", "-96"].iter().enumerate() {
+                    let frac = i as f32 / 4.0;
+                    let gy = plot.y + 8.0 + (plot.h - 24.0) * frac;
+                    d.draw_line_ex(
+                        Vec2::new(plot.x, gy),
+                        Vec2::new(plot.x + plot.w, gy),
+                        1.0,
+                        Color::rgb(22, 25, 32),
+                    );
+                    d.draw_text(db_lbl, plot.x + 4.0, gy - 9.0, 8.0, Color::rgba(130, 140, 158, 170));
+                }
+                // Vertical frequency grid aligned with LOG/LIN ticks
+                for (u, lbl) in &ticks {
+                    let gx = plot.x + u * plot.w;
+                    d.draw_line_ex(
+                        Vec2::new(gx, plot.y),
+                        Vec2::new(gx, plot.y + plot.h - 14.0),
+                        1.0,
+                        Color::rgb(22, 25, 32),
+                    );
+                    let tx = (gx - lbl.len() as f32 * 3.0).clamp(plot.x + 2.0, plot.x + plot.w - lbl.len() as f32 * 6.0 - 2.0);
+                    d.draw_text(lbl, tx, plot.y + plot.h - 11.0, 8.0, Color::MUTED);
+                }
+                if self.spectrum.bins.len() >= 2 {
+                    let passes = match self.chart_smooth {
+                        ChartSmooth::Fast => 0,
+                        ChartSmooth::Smooth => 1,
+                        ChartSmooth::Silky => 3,
+                    };
+                    let subdiv = match self.chart_smooth {
+                        ChartSmooth::Fast => 1,
+                        ChartSmooth::Smooth => 2,
+                        ChartSmooth::Silky => 3,
+                    };
+                    smooth_curve(&self.spectrum.bins, &mut self.smooth_bins, passes);
+                    smooth_curve(&self.spectrum.hold, &mut self.smooth_hold, passes.min(1));
+
+                    self.curve_pts.clear();
+                    self.hold_pts.clear();
+                    let n = (self.smooth_bins.len() - 1) as f32;
+                    let plot_inner_h = (plot.h - 24.0).max(40.0);
+                    for (i, (&mag, &hold)) in self
+                        .smooth_bins
+                        .iter()
+                        .zip(self.smooth_hold.iter())
+                        .enumerate()
+                    {
+                        let x = plot.x + (i as f32 / n) * plot.w;
+                        let y = plot.y + 8.0 + plot_inner_h * (1.0 - mag.clamp(0.0, 1.0));
+                        let yh = plot.y + 8.0 + plot_inner_h * (1.0 - hold.clamp(0.0, 1.0));
+                        self.curve_pts.push(Vec2::new(x, y));
+                        self.hold_pts.push(Vec2::new(x, yh));
+                    }
+
+                    catmull_rom_upsample(
+                        &self.curve_pts,
+                        &mut self.spline_pts,
+                        subdiv,
+                        plot.y + 2.0,
+                        plot.y + 8.0 + plot_inner_h,
+                    );
+                    self.spline_amps.clear();
+                    for p in &self.spline_pts {
+                        let amp = (1.0 - (p.y - (plot.y + 8.0)) / plot_inner_h).clamp(0.0, 1.0);
+                        self.spline_amps.push(amp);
+                    }
+                    d.draw_palette_curve(
+                        &self.spline_pts,
+                        &self.spline_amps,
+                        plot.y + 8.0 + plot_inner_h,
+                        self.palette,
+                    );
+                    d.draw_line_strip(&self.hold_pts, 1.0, Color::rgba(245, 190, 65, 155));
+                }
+
+                // Live hover cursor crosshair + exact Freq / Note / dB readout
+                if plot.contains(d.mouse()) {
+                    let mx = d.mouse().x;
+                    let my = d.mouse().y;
+                    let u = ((mx - plot.x) / plot.w.max(1.0)).clamp(0.0, 1.0);
+                    let freq = norm_to_freq(u, min_f, max_f, self.freq_scale);
+                    let plot_inner_h = (plot.h - 24.0).max(40.0);
+                    let db = -96.0 * ((my - (plot.y + 8.0)) / plot_inner_h).clamp(0.0, 1.0);
+                    let line_c = Color::rgba(220, 228, 244, 110);
+                    d.draw_line_ex(Vec2::new(mx, plot.y), Vec2::new(mx, plot.y + plot.h - 14.0), 1.0, line_c);
+                    d.draw_line_ex(Vec2::new(plot.x, my), Vec2::new(plot.x + plot.w, my), 1.0, line_c);
+                    let note = freq_to_note(freq);
+                    let readout = if freq >= 1000.0 {
+                        format!("{:.2} KHZ  {}  {:.1} DB", freq / 1000.0, note, db)
+                    } else {
+                        format!("{:.0} HZ  {}  {:.1} DB", freq, note, db)
+                    };
+                    let rw = readout.len() as f32 * 6.0 + 10.0;
+                    let rx_box = (mx + 10.0).min(plot.x + plot.w - rw - 4.0);
+                    let ry_box = (my - 20.0).max(plot.y + 4.0);
+                    d.draw_rectangle_rec(Rect::new(rx_box, ry_box, rw, 16.0), Color::rgba(14, 16, 22, 225));
+                    d.draw_text(&readout, rx_box + 5.0, ry_box + 4.0, 8.0, self.palette.accent());
+                }
+            }
+            ViewTab::Spectrogram2D => {
+                if let Some(tex) = self.spec_tex {
+                    d.draw_spectrogram_2d(tex, plot, self.palette);
+                }
+                // Semi-transparent bottom frequency axis bar
+                let axis_y = plot.y + plot.h - 15.0;
+                d.draw_rectangle_rec(Rect::new(plot.x, axis_y, plot.w, 15.0), Color::rgba(10, 12, 16, 200));
+                for (u, lbl) in &ticks {
+                    let gx = plot.x + u * plot.w;
+                    d.draw_line_ex(Vec2::new(gx, axis_y), Vec2::new(gx, axis_y + 3.0), 1.0, Color::MUTED);
+                    let tx = (gx - lbl.len() as f32 * 3.0).clamp(plot.x + 2.0, plot.x + plot.w - lbl.len() as f32 * 6.0 - 2.0);
+                    d.draw_text(lbl, tx, axis_y + 4.0, 8.0, Color::TEXT);
+                }
+                // Live hover frequency crosshair & readout on 2D spectrogram
+                if plot.contains(d.mouse()) {
+                    let mx = d.mouse().x;
+                    let u = ((mx - plot.x) / plot.w.max(1.0)).clamp(0.0, 1.0);
+                    let freq = norm_to_freq(u, min_f, max_f, self.freq_scale);
+                    d.draw_line_ex(Vec2::new(mx, plot.y), Vec2::new(mx, axis_y), 1.0, Color::rgba(255, 255, 255, 115));
+                    let note = freq_to_note(freq);
+                    let readout = if freq >= 1000.0 {
+                        format!("{:.2} KHZ  {}", freq / 1000.0, note)
+                    } else {
+                        format!("{:.0} HZ  {}", freq, note)
+                    };
+                    let rw = readout.len() as f32 * 6.0 + 10.0;
+                    let rx_box = (mx + 10.0).min(plot.x + plot.w - rw - 4.0);
+                    d.draw_rectangle_rec(Rect::new(rx_box, plot.y + 8.0, rw, 16.0), Color::rgba(14, 16, 22, 225));
+                    d.draw_text(&readout, rx_box + 5.0, plot.y + 12.0, 8.0, self.palette.accent());
+                }
+            }
+            ViewTab::Both => {
+                // showcqt-style combined view: Spectrum (top) | Piano/Freq strip | Spectral stream (bottom)
+                let strip_h = 20.0;
+                let top_plot_h = ((plot.h - strip_h) * 0.42).max(90.0);
+                let bot_plot_h = (plot.h - strip_h - top_plot_h).max(90.0);
+                let top_rect = Rect::new(plot.x, plot.y, plot.w, top_plot_h);
+                let strip_rect = Rect::new(plot.x, plot.y + top_plot_h, plot.w, strip_h);
+                let bot_rect = Rect::new(plot.x, strip_rect.y + strip_h, plot.w, bot_plot_h);
+
+                // Top: dB grid + vertical freq grid + amplitude-colored spline spectrum
+                for (i, db_lbl) in ["0", "-32", "-64", "-96"].iter().enumerate() {
+                    let frac = i as f32 / 3.0;
+                    let gy = top_rect.y + 6.0 + (top_rect.h - 10.0) * frac;
+                    d.draw_line_ex(
+                        Vec2::new(top_rect.x, gy),
+                        Vec2::new(top_rect.x + top_rect.w, gy),
+                        1.0,
+                        Color::rgb(22, 25, 32),
+                    );
+                    d.draw_text(db_lbl, top_rect.x + 4.0, gy - 8.0, 8.0, Color::rgba(130, 140, 158, 160));
+                }
+                for (u, _) in &ticks {
+                    let gx = top_rect.x + u * top_rect.w;
+                    d.draw_line_ex(
+                        Vec2::new(gx, top_rect.y),
+                        Vec2::new(gx, top_rect.y + top_rect.h),
+                        1.0,
+                        Color::rgb(22, 25, 32),
+                    );
+                }
+                if self.spectrum.bins.len() >= 2 {
+                    let passes = match self.chart_smooth {
+                        ChartSmooth::Fast => 0,
+                        ChartSmooth::Smooth => 1,
+                        ChartSmooth::Silky => 3,
+                    };
+                    let subdiv = match self.chart_smooth {
+                        ChartSmooth::Fast => 1,
+                        ChartSmooth::Smooth => 2,
+                        ChartSmooth::Silky => 3,
+                    };
+                    smooth_curve(&self.spectrum.bins, &mut self.smooth_bins, passes);
+                    smooth_curve(&self.spectrum.hold, &mut self.smooth_hold, passes.min(1));
+                    self.curve_pts.clear();
+                    self.hold_pts.clear();
+                    let n = (self.smooth_bins.len() - 1) as f32;
+                    let inner_h = (top_rect.h - 10.0).max(30.0);
+                    for (i, (&mag, &hold)) in self
+                        .smooth_bins
+                        .iter()
+                        .zip(self.smooth_hold.iter())
+                        .enumerate()
+                    {
+                        let x = top_rect.x + (i as f32 / n) * top_rect.w;
+                        let y = top_rect.y + 6.0 + inner_h * (1.0 - mag.clamp(0.0, 1.0));
+                        let yh = top_rect.y + 6.0 + inner_h * (1.0 - hold.clamp(0.0, 1.0));
+                        self.curve_pts.push(Vec2::new(x, y));
+                        self.hold_pts.push(Vec2::new(x, yh));
+                    }
+                    catmull_rom_upsample(
+                        &self.curve_pts,
+                        &mut self.spline_pts,
+                        subdiv,
+                        top_rect.y + 2.0,
+                        top_rect.y + 6.0 + inner_h,
+                    );
+                    self.spline_amps.clear();
+                    for p in &self.spline_pts {
+                        let amp = (1.0 - (p.y - (top_rect.y + 6.0)) / inner_h).clamp(0.0, 1.0);
+                        self.spline_amps.push(amp);
+                    }
+                    d.draw_palette_curve(
+                        &self.spline_pts,
+                        &self.spline_amps,
+                        top_rect.y + 6.0 + inner_h,
+                        self.palette,
+                    );
+                    d.draw_line_strip(&self.hold_pts, 1.0, Color::rgba(245, 190, 65, 145));
+                }
+
+                // Middle: subtle showcqt-inspired piano-key strip + aligned freq labels
+                d.draw_rectangle_rec(strip_rect, Color::rgb(16, 18, 24));
+                const IS_BLACK: [bool; 12] = [
+                    false, true, false, true, false, false, true, false, true, false, true, false,
+                ];
+                for midi in 16..=127 {
+                    let f = 440.0 * 2.0_f32.powf((midi as f32 - 69.0) / 12.0);
+                    if f < min_f || f > max_f {
+                        continue;
+                    }
+                    let u = freq_to_norm(f, min_f, max_f, self.freq_scale);
+                    let px = strip_rect.x + u * strip_rect.w;
+                    let note = (midi % 12) as usize;
+                    if IS_BLACK[note] {
+                        d.draw_rectangle_rec(
+                            Rect::new(px - 1.0, strip_rect.y, 2.0, 8.0),
+                            Color::rgb(8, 9, 12),
+                        );
+                    } else if note == 0 {
+                        // Mark C notes with a faint tick
+                        d.draw_line_ex(
+                            Vec2::new(px, strip_rect.y),
+                            Vec2::new(px, strip_rect.y + strip_h),
+                            1.0,
+                            Color::rgb(52, 58, 72),
+                        );
+                    }
+                }
+                for (u, lbl) in &ticks {
+                    let gx = strip_rect.x + u * strip_rect.w;
+                    let tx = (gx - lbl.len() as f32 * 3.0)
+                        .clamp(strip_rect.x + 2.0, strip_rect.x + strip_rect.w - lbl.len() as f32 * 6.0 - 2.0);
+                    d.draw_text(lbl, tx, strip_rect.y + 9.0, 8.0, Color::TEXT);
+                }
+                d.draw_line_ex(
+                    Vec2::new(strip_rect.x, strip_rect.y),
+                    Vec2::new(strip_rect.x + strip_rect.w, strip_rect.y),
+                    1.0,
+                    Color::rgb(42, 48, 60),
+                );
+                d.draw_line_ex(
+                    Vec2::new(strip_rect.x, strip_rect.y + strip_h),
+                    Vec2::new(strip_rect.x + strip_rect.w, strip_rect.y + strip_h),
+                    1.0,
+                    Color::rgb(42, 48, 60),
+                );
+
+                // Bottom: scrolling 2D spectral stream locked to the exact same frequency axis
+                if let Some(tex) = self.spec_tex {
+                    d.draw_spectrogram_2d(tex, bot_rect, self.palette);
+                }
+
+                // Unified hover crosshair spanning both spectrum and waterfall stream
+                if plot.contains(d.mouse()) {
+                    let mx = d.mouse().x;
+                    let my = d.mouse().y;
+                    let u = ((mx - plot.x) / plot.w.max(1.0)).clamp(0.0, 1.0);
+                    let freq = norm_to_freq(u, min_f, max_f, self.freq_scale);
+                    d.draw_line_ex(
+                        Vec2::new(mx, plot.y),
+                        Vec2::new(mx, plot.y + plot.h),
+                        1.0,
+                        Color::rgba(255, 255, 255, 115),
+                    );
+                    let note = freq_to_note(freq);
+                    let readout = if top_rect.contains(d.mouse()) {
+                        let inner_h = (top_rect.h - 10.0).max(30.0);
+                        let db = -96.0 * ((my - (top_rect.y + 6.0)) / inner_h).clamp(0.0, 1.0);
+                        if freq >= 1000.0 {
+                            format!("{:.2} KHZ  {}  {:.1} DB", freq / 1000.0, note, db)
+                        } else {
+                            format!("{:.0} HZ  {}  {:.1} DB", freq, note, db)
+                        }
+                    } else if freq >= 1000.0 {
+                        format!("{:.2} KHZ  {}", freq / 1000.0, note)
+                    } else {
+                        format!("{:.0} HZ  {}", freq, note)
+                    };
+                    let rw = readout.len() as f32 * 6.0 + 10.0;
+                    let rx_box = (mx + 10.0).min(plot.x + plot.w - rw - 4.0);
+                    d.draw_rectangle_rec(
+                        Rect::new(rx_box, plot.y + 6.0, rw, 16.0),
+                        Color::rgba(14, 16, 22, 230),
+                    );
+                    d.draw_text(&readout, rx_box + 5.0, plot.y + 10.0, 8.0, self.palette.accent());
+                }
+            }
+            ViewTab::Spectrogram3D => {
+                // Capture drags starting inside the plot (keep active even outside plot edges).
+                let in_plot = plot.contains(d.mouse());
+                if in_plot && d.input.left_pressed {
+                    self.orbiting_3d = true;
+                }
+                if !d.is_mouse_down(MouseButton::Left) {
+                    self.orbiting_3d = false;
+                }
+                let pan_down =
+                    d.is_mouse_down(MouseButton::Right) || d.is_mouse_down(MouseButton::Middle);
+                if in_plot && pan_down && !self.panning_3d {
+                    self.panning_3d = true;
+                }
+                if !pan_down {
+                    self.panning_3d = false;
+                }
+
+                let delta = d.input.delta();
+                if self.orbiting_3d {
+                    self.camera.yaw += delta.x * 0.008;
+                    // Drag up -> view rises over the top; drag down -> lowers toward horizon.
+                    self.camera.pitch = (self.camera.pitch - delta.y * 0.008).clamp(-0.30, 1.55);
+                } else if self.panning_3d {
+                    self.camera.pan_x = (self.camera.pan_x + delta.x * 0.0035).clamp(-2.0, 2.0);
+                    self.camera.pan_y = (self.camera.pan_y + delta.y * 0.0035).clamp(-2.0, 2.0);
+                }
+                if in_plot && d.input.wheel != 0.0 {
+                    self.camera.distance =
+                        (self.camera.distance - d.input.wheel * 0.14).clamp(0.65, 5.0);
+                }
+                self.camera.mesh_res = Some(self.mesh_quality.resolution());
+                self.camera.palette = self.palette;
+                self.camera.freq_labels = match self.freq_scale {
+                    FreqScale::Log => vec![
+                        (freq_to_norm(50.0, min_f, max_f, FreqScale::Log), "50"),
+                        (freq_to_norm(100.0, min_f, max_f, FreqScale::Log), "100"),
+                        (freq_to_norm(500.0, min_f, max_f, FreqScale::Log), "500"),
+                        (freq_to_norm(1000.0, min_f, max_f, FreqScale::Log), "1K"),
+                        (freq_to_norm(5000.0, min_f, max_f, FreqScale::Log), "5K"),
+                        (freq_to_norm(20_000.0, min_f, max_f, FreqScale::Log), "20K"),
+                    ],
+                    FreqScale::Linear => vec![
+                        (0.0, "0"),
+                        (0.25, "5K"),
+                        (0.5, "10K"),
+                        (0.75, "15K"),
+                        (1.0, "20K"),
+                    ],
+                };
+                if let Some(hf) = self.spec_hf {
+                    d.draw_heightfield_3d(hf, plot, &self.camera);
+                }
+
+                // Minimal floating 3D nav bar in top-left corner of viewport
+                let nx = plot.x + 8.0;
+                let ny = plot.y + 8.0;
+                if d.button(Rect::new(nx, ny, 34.0, 17.0), "ISO") {
+                    self.camera.preset_iso();
+                }
+                if d.button(Rect::new(nx + 37.0, ny, 34.0, 17.0), "TOP") {
+                    self.camera.preset_top();
+                }
+                if d.button(Rect::new(nx + 74.0, ny, 36.0, 17.0), "FRNT") {
+                    self.camera.preset_front();
+                }
+                if d.button(Rect::new(nx + 113.0, ny, 36.0, 17.0), "SIDE") {
+                    self.camera.preset_side();
+                }
+                let q_lbl = self.mesh_quality.label();
+                if d.button(Rect::new(nx + 152.0, ny, 44.0, 17.0), q_lbl) {
+                    self.set_mesh_quality(self.mesh_quality.next());
+                }
+                if d.button(Rect::new(nx + 199.0, ny, 34.0, 17.0), self.freq_scale.label()) {
+                    self.freq_scale = self.freq_scale.toggle();
+                    self.pending_freq_scale = Some(self.freq_scale);
+                }
+                if d.button(Rect::new(nx + 236.0, ny, 56.0, 17.0), self.palette.label()) {
+                    self.palette = self.palette.next();
+                    self.camera.palette = self.palette;
+                }
+                let hint = format!(
+                    "{}X{}  L:ORB R:PAN WHL:ZM",
+                    self.mesh_quality.resolution().0,
+                    self.mesh_quality.resolution().1
+                );
+                d.draw_text(&hint, plot.x + 8.0, plot.y + plot.h - 14.0, 8.0, Color::rgba(150, 160, 178, 170));
+            }
+        }
+
+        // --- Compact Right Rail (flat sections separated by 1px hairlines) ---
+        let rx = main_w + 1.0;
+        let pad = 10.0;
+        let rw = rail_w - 2.0 * pad;
+
+        // Section 1: Loudness numbers + sparkline
+        let mut y = body_y + 8.0;
+        let i_str = format!("I {}", fmt_db(self.snapshot.loudness.integrated_lufs));
+        d.draw_text(&i_str, rx + pad, y, 16.0, Color::CYAN);
+        y += 22.0;
+        let ms_str = format!(
+            "M{}  S{}",
+            fmt_db(self.snapshot.loudness.momentary_lufs),
+            fmt_db(self.snapshot.loudness.short_term_lufs)
+        );
+        d.draw_text(&ms_str, rx + pad, y, 8.0, Color::TEXT);
+        y += 12.0;
+        let tp_col = if self.snapshot.levels.true_peak_max_db > -1.0 {
+            Color::RED
+        } else {
+            Color::GREEN
+        };
+        let lt_str = format!(
+            "LRA{:4.1}  TP{}",
+            self.snapshot.loudness.lra_lu,
+            fmt_db(self.snapshot.levels.true_peak_max_db)
+        );
+        d.draw_text(&lt_str, rx + pad, y, 8.0, tp_col);
+        y += 14.0;
+
+        // Compact smoothed loudness sparkline
+        let spark = Rect::new(rx + pad, y, rw, 58.0);
+        d.draw_rectangle_rec(spark, Color::rgb(13, 15, 20));
+        let target_norm = db_to_norm(self.target.lufs(), -48.0, 0.0);
+        let target_y = spark.y + spark.h * (1.0 - target_norm);
+        d.draw_line_ex(
+            Vec2::new(spark.x, target_y),
+            Vec2::new(spark.x + spark.w, target_y),
+            1.0,
+            Color::rgba(245, 190, 65, 160),
+        );
+        if self.loudness_history.len() >= 2 {
+            self.curve_pts.clear();
+            let n = (self.loudness_history.len() - 1) as f32;
+            for (idx, &lufs) in self.loudness_history.iter().enumerate() {
+                let x = spark.x + (idx as f32 / n) * spark.w;
+                let py = spark.y + spark.h * (1.0 - db_to_norm(lufs, -48.0, 0.0));
+                self.curve_pts.push(Vec2::new(x, py));
+            }
+            catmull_rom_upsample(
+                &self.curve_pts,
+                &mut self.spline_pts,
+                2,
+                spark.y + 1.0,
+                spark.y + spark.h - 1.0,
+            );
+            d.draw_filled_curve(
+                &self.spline_pts,
+                spark.y + spark.h - 1.0,
+                Color::rgba(56, 200, 235, 72),
+                Color::rgba(13, 15, 20, 8),
+            );
+            d.draw_line_strip(&self.spline_pts, 1.2, Color::CYAN);
+        }
+        y = spark.y + spark.h + 10.0;
+        d.draw_line_ex(Vec2::new(rx, y), Vec2::new(w, y), 1.0, hairline);
+        y += 8.0;
+
+        // Section 2: Slim multi-channel level meters (adapts to Stereo, 5.1, 7.1, 8.1, Ambisonics IEM)
+        let ch_count = self.snapshot.channels.clamp(1, 16);
+        let names = self.snapshot.layout.channel_names();
+        let meter_h = (body_h * 0.30).clamp(110.0, 185.0);
+        let bar_gap = 2.0;
+        let bar_w = ((rw - bar_gap * (ch_count.saturating_sub(1) as f32)) / ch_count as f32).max(5.0);
+        for c in 0..ch_count {
+            let bx = rx + pad + c as f32 * (bar_w + bar_gap);
+            let track_h = meter_h - 14.0;
+            d.draw_rectangle_rec(Rect::new(bx, y, bar_w, track_h), Color::rgb(14, 16, 22));
+            let peak_n = db_to_norm(self.snapshot.levels.per_ch_peak_db[c], -60.0, 0.0);
+            let rms_n = db_to_norm(self.snapshot.levels.per_ch_rms_db[c], -60.0, 0.0);
+            let fill_h = track_h * peak_n;
+            let bar_col = if peak_n > 0.96 {
+                Color::RED
+            } else if peak_n > 0.80 {
+                Color::AMBER
+            } else {
+                Color::GREEN
+            };
+            d.draw_rectangle_rec(Rect::new(bx, y + track_h - fill_h, bar_w, fill_h), bar_col);
+            let rms_y = y + track_h * (1.0 - rms_n);
+            d.draw_line_ex(Vec2::new(bx, rms_y), Vec2::new(bx + bar_w, rms_y), 1.0, Color::WHITE);
+            let label = names.get(c).copied().unwrap_or("?");
+            if bar_w >= 11.0 || ch_count <= 9 {
+                d.draw_text(
+                    label,
+                    bx + (bar_w - label.len() as f32 * 6.0).max(0.0) * 0.5,
+                    y + track_h + 4.0,
+                    8.0,
+                    Color::MUTED,
+                );
+            }
+        }
+        y += meter_h + 6.0;
+        d.draw_line_ex(Vec2::new(rx, y), Vec2::new(w, y), 1.0, hairline);
+        y += 8.0;
+
+        // Section 3: Compact Vectorscope + Correlation bar
+        let scope_h = (h - y - 34.0).max(80.0);
+        let scope = Rect::new(rx + pad, y, rw, scope_h);
+        d.draw_rectangle_rec(scope, Color::rgb(12, 14, 19));
+        let scx = scope.x + scope.w * 0.5;
+        let scy = scope.y + scope.h * 0.5;
+        d.draw_line_ex(Vec2::new(scx, scope.y), Vec2::new(scx, scope.y + scope.h), 1.0, Color::rgb(26, 30, 38));
+        d.draw_line_ex(Vec2::new(scope.x, scy), Vec2::new(scope.x + scope.w, scy), 1.0, Color::rgb(26, 30, 38));
+        self.vec_pts.clear();
+        for p in &self.vectorscope {
+            self.vec_pts.push(Vec2::new(p.x, p.y));
+        }
+        d.draw_vector_points(scope, &self.vec_pts, Color::rgba(58, 224, 152, 215));
+
+        let corr_y = scope.y + scope.h + 6.0;
+        let corr_bar = Rect::new(rx + pad, corr_y, rw, 8.0);
+        d.draw_rectangle_rec(corr_bar, Color::rgb(16, 18, 24));
+        let mid_x = corr_bar.x + corr_bar.w * 0.5;
+        let corr = self.snapshot.stereo.correlation.clamp(-1.0, 1.0);
+        let cx = mid_x + corr * (corr_bar.w * 0.48);
+        let corr_col = if corr < 0.0 { Color::RED } else { Color::GREEN };
+        d.draw_rectangle_rec(
+            Rect::new(cx.min(mid_x), corr_bar.y + 1.0, (cx - mid_x).abs().max(2.0), corr_bar.h - 2.0),
+            corr_col,
+        );
+        let vs_tag = if matches!(
+            self.snapshot.layout,
+            ChannelLayout::AmbisonicsFoa | ChannelLayout::AmbisonicsSoa | ChannelLayout::AmbisonicsToa
+        ) {
+            format!("CORR{:+.2} IEM", corr)
+        } else {
+            format!("CORR{:+.2} W{:2.0}%", corr, self.snapshot.stereo.width * 100.0)
+        };
+        d.draw_text(&vs_tag, corr_bar.x, corr_bar.y + 11.0, 8.0, Color::MUTED);
+
+        // --- Collapsible Configuration Popover (closed by default) ---
+        if self.config_open {
+            let pop_w = 204.0;
+            let pop_h = 358.0;
+            let pop = Rect::new(w - pop_w - 8.0, top_h + 6.0, pop_w, pop_h);
+            d.draw_rectangle_rec(pop, Color::rgba(20, 22, 30, 246));
+            d.draw_rectangle_lines(pop, 1.0, self.palette.accent());
+
+            let mut cy = pop.y + 8.0;
+            let lx = pop.x + 8.0;
+            let bw = pop.w - 16.0;
+            d.draw_text("CONFIGURATION", lx, cy, 8.0, self.palette.accent());
+            cy += 14.0;
+
+            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("MODE: {}", self.transform_mode.label())) {
+                self.transform_mode = self.transform_mode.next();
+                self.pending_transform_mode = Some(self.transform_mode);
+            }
+            cy += 22.0;
+
+            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("MIX: {}", self.analysis_mode.label())) {
+                self.analysis_mode = self.analysis_mode.next();
+                self.pending_analysis_mode = Some(self.analysis_mode);
+            }
+            cy += 22.0;
+
+            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("WIN: {}", self.window_kind.label())) {
+                self.window_kind = self.window_kind.next();
+                self.pending_fft_config = Some((self.fft_size, self.window_kind));
+            }
+            cy += 22.0;
+
+            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("FFT: {}", self.fft_size.label())) {
+                self.fft_size = self.fft_size.next();
+                self.pending_fft_config = Some((self.fft_size, self.window_kind));
+            }
+            cy += 22.0;
+
+            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("TARGET: {}", self.target.label())) {
+                self.target = self.target.next();
+            }
+            cy += 22.0;
+
+            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("SCALE: {}", self.freq_scale.label())) {
+                self.freq_scale = self.freq_scale.toggle();
+                self.pending_freq_scale = Some(self.freq_scale);
+            }
+            cy += 22.0;
+
+            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("DECAY: {}", self.decay_rate.label())) {
+                self.decay_rate = self.decay_rate.next();
+                self.pending_decay_rate = Some(self.decay_rate);
+            }
+            cy += 22.0;
+
+            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("COLOR: {}", self.palette.label())) {
+                self.palette = self.palette.next();
+                self.camera.palette = self.palette;
+            }
+            cy += 22.0;
+
+            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("SMOOTH: {}", self.chart_smooth.label())) {
+                self.chart_smooth = self.chart_smooth.next();
+            }
+            cy += 22.0;
+
+            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("3D MESH: {}", self.mesh_quality.label())) {
+                self.set_mesh_quality(self.mesh_quality.next());
+            }
+            cy += 22.0;
+
+            let half = (bw - 4.0) * 0.5;
+            if d.button(Rect::new(lx, cy, half, 19.0), if self.camera.show_wireframe { "WIRE: ON" } else { "WIRE: OFF" }) {
+                self.camera.show_wireframe = !self.camera.show_wireframe;
+            }
+            if d.button(Rect::new(lx + half + 4.0, cy, half, 19.0), if self.camera.show_grid { "GRID: ON" } else { "GRID: OFF" }) {
+                self.camera.show_grid = !self.camera.show_grid;
+            }
+            cy += 22.0;
+
+            if d.button(Rect::new(lx, cy, half, 19.0), "GAIN -") {
+                self.camera.height_scale = (self.camera.height_scale - 0.10).max(0.20);
+            }
+            if d.button(Rect::new(lx + half + 4.0, cy, half, 19.0), "GAIN +") {
+                self.camera.height_scale = (self.camera.height_scale + 0.10).min(1.20);
+            }
+            cy += 22.0;
+
+            if d.button(Rect::new(lx, cy, half, 19.0), if self.paused { "RESUME" } else { "PAUSE" }) {
+                self.paused = !self.paused;
+            }
+            if d.button(Rect::new(lx + half + 4.0, cy, half, 19.0), "RESET") {
+                self.clear_history();
+                self.camera.preset_iso();
+            }
+            cy += 24.0;
+
+            d.draw_text("CLICK CFG- TO COLLAPSE", lx, cy, 8.0, Color::MUTED);
+        }
+    }
+}
+
+/// Minimal editor handle for truce plugin registration.
+/// Native Win32/D3D11 host-embedded window attaches here.
+pub struct NullEditor;
+
+impl Editor for NullEditor {
+    fn size(&self) -> (u32, u32) {
+        (920, 520)
+    }
+
+    fn open(&mut self, _parent: truce::core::editor::RawWindowHandle, _context: PluginContext) {}
+
+    fn close(&mut self) {}
+}

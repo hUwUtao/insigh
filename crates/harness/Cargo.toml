@@ -1,0 +1,10 @@
+[package]
+name = "insigh-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+insigh = { path = "../app" }
+insigh-dsp = { path = "../dsp" }
+insigh-gfx = { path = "../gfx" }

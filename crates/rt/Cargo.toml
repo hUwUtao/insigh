@@ -1,0 +1,10 @@
+[package]
+name = "insigh-rt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+assert_no_alloc = "1.1"

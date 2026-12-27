@@ -1,0 +1,14 @@
+[vendor]
+name = "Pieworks"
+id = "work.stdpi.audio"
+url = "https://stdpi.work"
+au_manufacturer = "PieW"
+
+[[plugin]]
+name = "Insigh"
+bundle_id = "work.stdpi.audio.insigh"
+crate = "insigh"
+fourcc = "Insg"
+description = "Zero-latency GPU/CPU audio analyzer supporting stereo, surround 8.1, and Ambisonics (IEM)."
+category = "effect"
+vst3_subcategory = "Analyzer"

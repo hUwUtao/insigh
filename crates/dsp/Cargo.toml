@@ -1,0 +1,12 @@
+[package]
+name = "insigh-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+insigh-rt = { path = "../rt" }
+realfft = "3.5"
+
+[dev-dependencies]
+assert_no_alloc = "1.1"

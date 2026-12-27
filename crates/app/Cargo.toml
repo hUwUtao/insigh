@@ -1,0 +1,23 @@
+[package]
+name = "insigh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "insigh"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+clap = ["truce/clap", "dep:truce-clap", "dep:clap-sys"]
+vst3 = ["truce/vst3", "dep:truce-vst3"]
+
+[dependencies]
+clap-sys = { version = "0.5", optional = true }
+insigh-dsp = { path = "../dsp" }
+insigh-gfx = { path = "../gfx" }
+insigh-rt = { path = "../rt" }
+truce = { version = "6.3.0", default-features = false }
+truce-clap = { version = "6.3.0", optional = true }
+truce-vst3 = { version = "6.3.0", optional = true }
