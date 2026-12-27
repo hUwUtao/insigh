@@ -160,6 +160,10 @@ struct RECT {
     bottom: LONG,
 }
 
+const SWP_NOZORDER: UINT = 0x0004;
+const SWP_NOACTIVATE: UINT = 0x0010;
+const SWP_ASYNCWINDOWPOS: UINT = 0x4000;
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> ATOM;
@@ -187,6 +191,15 @@ unsafe extern "system" {
         n_width: c_int,
         n_height: c_int,
         b_repaint: BOOL,
+    ) -> BOOL;
+    fn SetWindowPos(
+        h_wnd: HWND,
+        h_wnd_insert_after: HWND,
+        x: c_int,
+        y: c_int,
+        cx: c_int,
+        cy: c_int,
+        u_flags: UINT,
     ) -> BOOL;
     fn DefWindowProcW(h_wnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
     fn SetWindowLongPtrW(h_wnd: HWND, n_index: c_int, dw_new_long: isize) -> isize;
@@ -325,8 +338,14 @@ unsafe extern "system" fn wnd_proc(
 /// Embedded Win32 editor with dedicated 60 FPS OpenGL 3.3 Core (WGL) render thread
 /// and automatic GDI `StretchDIBits` fallback.
 pub struct Win32Editor {
-    width: Arc<AtomicU32>,
-    height: Arc<AtomicU32>,
+    /// Logical window size reported to `truce` (`size()` / `set_size()`).
+    logical_w: u32,
+    logical_h: u32,
+    /// Host DPI content scale factor delivered via `set_scale_factor()`.
+    scale: f64,
+    /// Physical child HWND pixel size shared with the render thread.
+    phys_w: Arc<AtomicU32>,
+    phys_h: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     parent_hwnd: HWND,
     hwnd: HWND,
@@ -336,15 +355,18 @@ pub struct Win32Editor {
     hub: Option<Arc<SharedHub>>,
 }
 
-// SAFETY: Host calls `Editor` methods on its UI thread; render thread only touches `HWND` via `GetDC`.
+// SAFETY: Host calls `Editor` methods on its UI thread; render thread only touches `HWND` via `GetDC`/`GetClientRect`.
 unsafe impl Send for Win32Editor {}
 
 impl Win32Editor {
     /// Create a new Win32 editor attached to an optional live `SharedHub`.
     pub fn new(hub: Option<Arc<SharedHub>>) -> Self {
         Self {
-            width: Arc::new(AtomicU32::new(920)),
-            height: Arc::new(AtomicU32::new(520)),
+            logical_w: 920,
+            logical_h: 520,
+            scale: 1.0,
+            phys_w: Arc::new(AtomicU32::new(920)),
+            phys_h: Arc::new(AtomicU32::new(520)),
             stop: Arc::new(AtomicBool::new(false)),
             parent_hwnd: ptr::null_mut(),
             hwnd: ptr::null_mut(),
@@ -353,6 +375,44 @@ impl Win32Editor {
             thread: None,
             hub,
         }
+    }
+
+    /// Compute the target physical pixel size of the child HWND (preferring the actual
+    /// attached parent client rect, falling back to `logical * scale`). Must run on UI thread.
+    fn compute_physical_size(&self) -> (u32, u32) {
+        if !self.parent_hwnd.is_null() {
+            let mut rc = RECT::default();
+            if unsafe { GetClientRect(self.parent_hwnd, &mut rc) } != 0 {
+                let pw = (rc.right - rc.left).max(0) as u32;
+                let ph = (rc.bottom - rc.top).max(0) as u32;
+                if pw > 0 && ph > 0 {
+                    return (pw, ph);
+                }
+            }
+        }
+        let s = self.scale.clamp(0.5, 4.0);
+        let pw = ((self.logical_w as f64) * s).round().max(1.0) as u32;
+        let ph = ((self.logical_h as f64) * s).round().max(1.0) as u32;
+        (pw, ph)
+    }
+
+    /// Resize the child HWND on the host UI thread to fill 100% of the parent client rect.
+    fn sync_child_to_parent(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let (pw, ph) = self.compute_physical_size();
+        let mut cur = RECT::default();
+        let cur_ok = unsafe { GetClientRect(self.hwnd, &mut cur) } != 0;
+        let cur_w = if cur_ok { (cur.right - cur.left).max(0) as u32 } else { 0 };
+        let cur_h = if cur_ok { (cur.bottom - cur.top).max(0) as u32 } else { 0 };
+        if cur_w != pw || cur_h != ph {
+            unsafe {
+                MoveWindow(self.hwnd, 0, 0, pw as c_int, ph as c_int, 1);
+            }
+        }
+        self.phys_w.store(pw, Ordering::Relaxed);
+        self.phys_h.store(ph, Ordering::Relaxed);
     }
 }
 
@@ -364,38 +424,29 @@ impl Drop for Win32Editor {
 
 impl Editor for Win32Editor {
     fn size(&self) -> (u32, u32) {
-        (
-            self.width.load(Ordering::Relaxed),
-            self.height.load(Ordering::Relaxed),
-        )
+        // Strictly logical points; truce-vst3/truce-clap scale by host DPI.
+        (self.logical_w, self.logical_h)
+    }
+
+    fn min_size(&self) -> (u32, u32) {
+        (480, 320)
     }
 
     fn can_resize(&self) -> bool {
         true
     }
 
+    fn set_scale_factor(&mut self, factor: f64) {
+        if factor.is_finite() && factor > 0.0 {
+            self.scale = factor.clamp(0.5, 4.0);
+            self.sync_child_to_parent();
+        }
+    }
+
     fn set_size(&mut self, width: u32, height: u32) -> bool {
-        let mut w = width.max(1);
-        let mut h = height.max(1);
-        // Always fill the full attached parent client rect (accounts for HiDPI scaling / host chrome).
-        if !self.parent_hwnd.is_null() {
-            let mut rc = RECT::default();
-            if unsafe { GetClientRect(self.parent_hwnd, &mut rc) } != 0 {
-                let pw = (rc.right - rc.left).max(0) as u32;
-                let ph = (rc.bottom - rc.top).max(0) as u32;
-                if pw > 0 && ph > 0 {
-                    w = pw;
-                    h = ph;
-                }
-            }
-        }
-        self.width.store(w, Ordering::Relaxed);
-        self.height.store(h, Ordering::Relaxed);
-        if !self.hwnd.is_null() {
-            unsafe {
-                MoveWindow(self.hwnd, 0, 0, w as c_int, h as c_int, 1);
-            }
-        }
+        self.logical_w = width.max(480);
+        self.logical_h = height.max(320);
+        self.sync_child_to_parent();
         true
     }
 
@@ -408,21 +459,11 @@ impl Editor for Win32Editor {
             return;
         }
         self.close();
+        self.parent_hwnd = parent_hwnd;
 
-        // Query actual attached parent client area so we fill 100% of the host window (even when DPI-scaled).
-        let mut w = self.width.load(Ordering::Relaxed).max(480);
-        let mut h = self.height.load(Ordering::Relaxed).max(320);
-        let mut rc = RECT::default();
-        if unsafe { GetClientRect(parent_hwnd, &mut rc) } != 0 {
-            let pw = (rc.right - rc.left).max(0) as u32;
-            let ph = (rc.bottom - rc.top).max(0) as u32;
-            if pw > 0 && ph > 0 {
-                w = pw;
-                h = ph;
-                self.width.store(w, Ordering::Relaxed);
-                self.height.store(h, Ordering::Relaxed);
-            }
-        }
+        let (pw, ph) = self.compute_physical_size();
+        self.phys_w.store(pw, Ordering::Relaxed);
+        self.phys_h.store(ph, Ordering::Relaxed);
         let (ev_tx, ev_rx) = ring::<WinEvent>(256);
 
         let h_inst = unsafe { GetModuleHandleW(ptr::null()) };
@@ -453,8 +494,8 @@ impl Editor for Win32Editor {
                 WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                 0,
                 0,
-                w as c_int,
-                h as c_int,
+                pw as c_int,
+                ph as c_int,
                 parent_hwnd,
                 ptr::null_mut(),
                 h_inst,
@@ -476,8 +517,8 @@ impl Editor for Win32Editor {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_t = Arc::clone(&stop);
-        let width_t = Arc::clone(&self.width);
-        let height_t = Arc::clone(&self.height);
+        let width_t = Arc::clone(&self.phys_w);
+        let height_t = Arc::clone(&self.phys_h);
         let hub = self.hub.clone();
         let parent_raw = parent_hwnd as usize;
         let hwnd_raw = hwnd as usize;
@@ -499,7 +540,10 @@ impl Editor for Win32Editor {
             .ok();
     }
 
-    fn idle(&mut self) {}
+    fn idle(&mut self) {
+        // Keep child HWND locked 1:1 to parent client rect on the host UI thread.
+        self.sync_child_to_parent();
+    }
 
     fn close(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -701,26 +745,47 @@ fn run_win32_loop(
     while !stop.load(Ordering::Acquire) {
         let frame_start = Instant::now();
 
-        // 0. Keep child HWND locked 1:1 to parent client rect (eliminates DPI / host-scale margins).
+        // 0. Keep child HWND locked 1:1 to parent client rect using non-blocking SWP_ASYNCWINDOWPOS
+        //    (safe cross-thread even when host never calls `idle()`), then sync GL/GDI to child rect.
         if !parent_hwnd.is_null() {
-            let mut rc = RECT::default();
-            if unsafe { GetClientRect(parent_hwnd, &mut rc) } != 0 {
-                let pw = (rc.right - rc.left).max(0) as u32;
-                let ph = (rc.bottom - rc.top).max(0) as u32;
-                if pw > 0 && ph > 0 && (pw != w || ph != h) {
-                    w = pw;
-                    h = ph;
-                    shared_w.store(w, Ordering::Relaxed);
-                    shared_h.store(h, Ordering::Relaxed);
+            let mut prc = RECT::default();
+            let mut crc = RECT::default();
+            if unsafe { GetClientRect(parent_hwnd, &mut prc) } != 0
+                && unsafe { GetClientRect(hwnd, &mut crc) } != 0
+            {
+                let pw = (prc.right - prc.left).max(0) as u32;
+                let ph = (prc.bottom - prc.top).max(0) as u32;
+                let cw = (crc.right - crc.left).max(0) as u32;
+                let ch = (crc.bottom - crc.top).max(0) as u32;
+                if pw > 0 && ph > 0 && (pw != cw || ph != ch) {
                     unsafe {
-                        MoveWindow(hwnd, 0, 0, w as c_int, h as c_int, 1);
+                        SetWindowPos(
+                            hwnd,
+                            ptr::null_mut(),
+                            0,
+                            0,
+                            pw as c_int,
+                            ph as c_int,
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                        );
                     }
-                    match &mut renderer {
-                        WinRenderer::Gl { backend, .. } => backend.resize(w, h),
-                        WinRenderer::Gdi { backend, bgra_buf } => {
-                            backend.resize(w, h);
-                            bgra_buf.resize((w * h * 4) as usize, 0);
-                        }
+                }
+            }
+        }
+        let mut rc = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut rc) } != 0 {
+            let cw = (rc.right - rc.left).max(0) as u32;
+            let ch = (rc.bottom - rc.top).max(0) as u32;
+            if cw > 0 && ch > 0 && (cw != w || ch != h) {
+                w = cw;
+                h = ch;
+                shared_w.store(w, Ordering::Relaxed);
+                shared_h.store(h, Ordering::Relaxed);
+                match &mut renderer {
+                    WinRenderer::Gl { backend, .. } => backend.resize(w, h),
+                    WinRenderer::Gdi { backend, bgra_buf } => {
+                        backend.resize(w, h);
+                        bgra_buf.resize((w * h * 4) as usize, 0);
                     }
                 }
             }

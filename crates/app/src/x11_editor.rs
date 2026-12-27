@@ -291,6 +291,9 @@ type GlxSwapIntervalMesaSgiFn = unsafe extern "C" fn(c_int) -> c_int;
 
 /// Embedded X11 editor that drives its own 60 FPS GPU (GLX 3.3) or CPU fallback render thread.
 pub struct X11Editor {
+    logical_w: u32,
+    logical_h: u32,
+    scale: f64,
     width: Arc<AtomicU32>,
     height: Arc<AtomicU32>,
     resize_dirty: Arc<AtomicBool>,
@@ -306,6 +309,9 @@ impl X11Editor {
     /// Create a new X11 editor attached to an optional live `SharedHub`.
     pub fn new(hub: Option<Arc<SharedHub>>) -> Self {
         Self {
+            logical_w: 920,
+            logical_h: 520,
+            scale: 1.0,
             width: Arc::new(AtomicU32::new(920)),
             height: Arc::new(AtomicU32::new(520)),
             resize_dirty: Arc::new(AtomicBool::new(false)),
@@ -324,19 +330,35 @@ impl Drop for X11Editor {
 
 impl Editor for X11Editor {
     fn size(&self) -> (u32, u32) {
-        (
-            self.width.load(Ordering::Relaxed),
-            self.height.load(Ordering::Relaxed),
-        )
+        (self.logical_w, self.logical_h)
+    }
+
+    fn min_size(&self) -> (u32, u32) {
+        (480, 320)
     }
 
     fn can_resize(&self) -> bool {
         true
     }
 
+    fn set_scale_factor(&mut self, factor: f64) {
+        if factor.is_finite() && factor > 0.0 {
+            self.scale = factor.clamp(0.5, 4.0);
+            let pw = ((self.logical_w as f64) * self.scale).round().max(1.0) as u32;
+            let ph = ((self.logical_h as f64) * self.scale).round().max(1.0) as u32;
+            self.width.store(pw, Ordering::Relaxed);
+            self.height.store(ph, Ordering::Relaxed);
+            self.resize_dirty.store(true, Ordering::Release);
+        }
+    }
+
     fn set_size(&mut self, width: u32, height: u32) -> bool {
-        self.width.store(width.max(480), Ordering::Relaxed);
-        self.height.store(height.max(320), Ordering::Relaxed);
+        self.logical_w = width.max(480);
+        self.logical_h = height.max(320);
+        let pw = ((self.logical_w as f64) * self.scale).round().max(1.0) as u32;
+        let ph = ((self.logical_h as f64) * self.scale).round().max(1.0) as u32;
+        self.width.store(pw, Ordering::Relaxed);
+        self.height.store(ph, Ordering::Relaxed);
         self.resize_dirty.store(true, Ordering::Release);
         true
     }
