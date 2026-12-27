@@ -275,6 +275,8 @@ type GlxCreateContextAttribsFn = unsafe extern "C" fn(
     c_int,
     *const c_int,
 ) -> GLXContext;
+type GlxSwapIntervalExtFn = unsafe extern "C" fn(*mut Display, Drawable, c_int);
+type GlxSwapIntervalMesaSgiFn = unsafe extern "C" fn(c_int) -> c_int;
 
 /// Embedded X11 editor that drives its own 60 FPS GPU (GLX 3.3) or CPU fallback render thread.
 pub struct X11Editor {
@@ -373,6 +375,7 @@ enum RenderBackend {
         backend: GlBackend,
         ctx: GLXContext,
         colormap: Colormap,
+        vsync: bool,
     },
     Soft {
         backend: SoftwareBackend,
@@ -518,6 +521,30 @@ unsafe fn try_init_glx(
         })
     };
 
+    // Enable true monitor VSync via glXSwapIntervalEXT / MESA / SGI
+    let vsync = unsafe {
+        let p_ext = glXGetProcAddressARB(b"glXSwapIntervalEXT\0".as_ptr());
+        if !p_ext.is_null() {
+            let f: GlxSwapIntervalExtFn = std::mem::transmute(p_ext);
+            f(display, win, 1);
+            true
+        } else {
+            let p_mesa = glXGetProcAddressARB(b"glXSwapIntervalMESA\0".as_ptr());
+            if !p_mesa.is_null() {
+                let f: GlxSwapIntervalMesaSgiFn = std::mem::transmute(p_mesa);
+                f(1) == 0
+            } else {
+                let p_sgi = glXGetProcAddressARB(b"glXSwapIntervalSGI\0".as_ptr());
+                if !p_sgi.is_null() {
+                    let f: GlxSwapIntervalMesaSgiFn = std::mem::transmute(p_sgi);
+                    f(1) == 0
+                } else {
+                    false
+                }
+            }
+        }
+    };
+
     match gl_backend {
         Some(backend) => Some((
             win,
@@ -525,6 +552,7 @@ unsafe fn try_init_glx(
                 backend,
                 ctx,
                 colormap,
+                vsync,
             },
         )),
         None => {
@@ -739,11 +767,26 @@ fn run_x11_loop(
                     view.vectorscope.extend_from_slice(pts);
                 }
             }
+            if let Ok(st) = hub.story.try_lock() {
+                view.story_view.sync_from(&st);
+            }
             view.dropped_samples = hub.dropped_samples.load(Ordering::Relaxed);
 
-            if view.loudness_history.is_empty() && last_history_len > 0 {
+            if (view.loudness_history.is_empty() && last_history_len > 0) || view.pending_reset {
+                view.pending_reset = false;
                 if let Ok(mut tx) = hub.cmd_tx.try_lock() {
                     let _ = tx.push(WorkerCmd::ResetIntegrated);
+                }
+            }
+            if let Some(p) = view.pending_lint_profile.take() {
+                if let Ok(mut tx) = hub.cmd_tx.try_lock() {
+                    let _ = tx.push(WorkerCmd::SetLintProfile(p));
+                }
+            }
+            if view.pending_export {
+                view.pending_export = false;
+                if let Ok(mut tx) = hub.cmd_tx.try_lock() {
+                    let _ = tx.push(WorkerCmd::ExportReport);
                 }
             }
             if let Some(scale) = view.pending_freq_scale.take() {
@@ -832,8 +875,19 @@ fn run_x11_loop(
         }
 
         let elapsed = frame_start.elapsed();
-        if elapsed < frame_budget {
-            thread::sleep(frame_budget - elapsed);
+        match &renderer {
+            RenderBackend::Gl { vsync: true, .. } => {
+                // glXSwapBuffers paces to the actual monitor refresh rate (60/120/144/240Hz).
+                // Guard only against drivers with VSync forced globally OFF spinning >500 FPS.
+                if elapsed < Duration::from_millis(2) {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            _ => {
+                if elapsed < frame_budget {
+                    thread::sleep(frame_budget - elapsed);
+                }
+            }
         }
     }
 
@@ -843,6 +897,7 @@ fn run_x11_loop(
             backend,
             ctx,
             colormap,
+            ..
         } => {
             drop(backend);
             unsafe {

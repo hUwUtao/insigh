@@ -220,6 +220,7 @@ unsafe extern "system" {
 
 type WglCreateContextAttribsArbFn =
     unsafe extern "system" fn(HDC, HGLRC, *const c_int) -> HGLRC;
+type WglSwapIntervalExtFn = unsafe extern "system" fn(c_int) -> BOOL;
 
 #[derive(Clone, Copy)]
 enum WinEvent {
@@ -482,6 +483,7 @@ enum WinRenderer {
     Gl {
         backend: GlBackend,
         hglrc: HGLRC,
+        vsync: bool,
     },
     Gdi {
         backend: SoftwareBackend,
@@ -585,8 +587,22 @@ unsafe fn try_init_wgl(hdc: HDC, w: u32, h: u32, gpu: &Gpu) -> Option<WinRendere
         })
     };
 
+    // Enable true monitor VSync via wglSwapIntervalEXT(1)
+    let swap_interval_ptr =
+        unsafe { wglGetProcAddress(b"wglSwapIntervalEXT\0".as_ptr() as *const c_char) };
+    let vsync = if !swap_interval_ptr.is_null() {
+        let swap_interval: WglSwapIntervalExtFn = unsafe { std::mem::transmute(swap_interval_ptr) };
+        unsafe { swap_interval(1) != 0 }
+    } else {
+        false
+    };
+
     match gl_backend {
-        Some(backend) => Some(WinRenderer::Gl { backend, hglrc }),
+        Some(backend) => Some(WinRenderer::Gl {
+            backend,
+            hglrc,
+            vsync,
+        }),
         None => {
             unsafe {
                 wglMakeCurrent(ptr::null_mut(), ptr::null_mut());
@@ -820,13 +836,24 @@ fn run_win32_loop(
         }
 
         let elapsed = frame_start.elapsed();
-        if elapsed < frame_budget {
-            thread::sleep(frame_budget - elapsed);
+        match &renderer {
+            WinRenderer::Gl { vsync: true, .. } => {
+                // SwapBuffers blocks on true monitor VSync (60/120/144/240Hz).
+                // Guard only against drivers with VSync forced globally OFF spinning at >500 FPS.
+                if elapsed < Duration::from_millis(2) {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            _ => {
+                if elapsed < frame_budget {
+                    thread::sleep(frame_budget - elapsed);
+                }
+            }
         }
     }
 
     // Clean GPU shutdown
-    if let WinRenderer::Gl { backend, hglrc } = renderer {
+    if let WinRenderer::Gl { backend, hglrc, .. } = renderer {
         drop(backend);
         unsafe {
             wglMakeCurrent(ptr::null_mut(), ptr::null_mut());
