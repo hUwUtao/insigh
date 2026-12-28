@@ -55,8 +55,14 @@ const WM_KILLFOCUS: UINT = 0x0008;
 const WM_ERASEBKGND: UINT = 0x0014;
 const WM_KEYDOWN: UINT = 0x0100;
 const WM_KEYUP: UINT = 0x0101;
+const WM_CHAR: UINT = 0x0102;
+const WM_DEADCHAR: UINT = 0x0103;
 const WM_SYSKEYDOWN: UINT = 0x0104;
 const WM_SYSKEYUP: UINT = 0x0105;
+const WM_SYSCHAR: UINT = 0x0106;
+const WM_SYSDEADCHAR: UINT = 0x0107;
+const WM_SYSCOMMAND: UINT = 0x0112;
+const SC_KEYMENU: WPARAM = 0xF100;
 const WM_MOUSEMOVE: UINT = 0x0200;
 
 const VK_SHIFT: c_int = 0x10;
@@ -387,6 +393,14 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_KILLFOCUS => {
                 let _ = ud.tx.push(WinEvent::Focus(false));
+                return 0;
+            }
+            // Swallow translated character messages and Alt-menu activation so Windows
+            // never plays its default system "ding" beep after shortcuts.
+            WM_CHAR | WM_DEADCHAR | WM_SYSCHAR | WM_SYSDEADCHAR => {
+                return 0;
+            }
+            WM_SYSCOMMAND if (wparam & 0xFFF0) == SC_KEYMENU => {
                 return 0;
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
