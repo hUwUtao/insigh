@@ -140,6 +140,8 @@ pub struct InputState {
     pub left_pressed: bool,
     /// Left button transitioned down -> up this frame.
     pub left_released: bool,
+    /// Right button transitioned up -> down this frame.
+    pub right_pressed: bool,
     /// Vertical scroll wheel delta.
     pub wheel: f32,
 }
@@ -157,6 +159,7 @@ impl InputState {
         self.prev_mouse = self.mouse;
         self.left_pressed = false;
         self.left_released = false;
+        self.right_pressed = false;
         self.wheel = 0.0;
     }
 }
@@ -641,6 +644,31 @@ impl Draw {
         let ty = rect.y + (rect.h - 8.0).max(2.0) * 0.5;
         self.draw_text(label, tx, ty, 10.0, Color::TEXT);
         clicked
+    }
+
+    /// Immediate-mode selector button: returns `+1` on left-click (next), `-1` on right-click (prev), `0` otherwise.
+    pub fn cycle_button(&mut self, rect: Rect, label: &str) -> i8 {
+        let hovered = rect.contains(self.input.mouse);
+        let dir = if hovered && self.input.left_pressed {
+            1
+        } else if hovered && self.input.right_pressed {
+            -1
+        } else {
+            0
+        };
+        let bg = if hovered {
+            Color::rgb(46, 52, 66)
+        } else {
+            Color::rgb(30, 34, 44)
+        };
+        let border = if hovered { Color::CYAN } else { Color::BORDER };
+        self.draw_rectangle_rec(rect, bg);
+        self.draw_rectangle_lines(rect, 1.0, border);
+        let text_w = (label.len() as f32) * 6.0;
+        let tx = rect.x + (rect.w - text_w).max(4.0) * 0.5;
+        let ty = rect.y + (rect.h - 8.0).max(2.0) * 0.5;
+        self.draw_text(label, tx, ty, 10.0, Color::TEXT);
+        dir
     }
 
     /// Simple immediate-mode tab button. Returns `true` when clicked this frame.

@@ -51,6 +51,56 @@ pub enum CheckStatus {
     Fail,
 }
 
+/// High-level category for collapsible grouped findings in the UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RuleCategory {
+    /// Loudness targets & peak ceilings.
+    Loud,
+    /// Micro/macro dynamics & limiting.
+    Dyn,
+    /// Tonal balance, tilt, resonances, sub/bandlimit.
+    Tone,
+    /// Phase, low-end mono, L/R balance.
+    Stereo,
+    /// DC, bit depth, clicks, dropouts/edges.
+    Integ,
+}
+
+impl RuleCategory {
+    /// All 5 categories in display order.
+    pub const ALL: [Self; 5] = [
+        Self::Loud,
+        Self::Dyn,
+        Self::Tone,
+        Self::Stereo,
+        Self::Integ,
+    ];
+
+    /// Short uppercase header label.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Loud => "LOUD / PEAK",
+            Self::Dyn => "DYNAMICS",
+            Self::Tone => "TONAL",
+            Self::Stereo => "STEREO",
+            Self::Integ => "INTEGRITY",
+        }
+    }
+
+    /// Zero-based index `[0..5]`.
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Loud => 0,
+            Self::Dyn => 1,
+            Self::Tone => 2,
+            Self::Stereo => 3,
+            Self::Integ => 4,
+        }
+    }
+}
+
 /// Identifier for each of the 20 built-in mastering checkup rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RuleId {
@@ -120,6 +170,26 @@ impl RuleId {
         Self::IntegClick,
         Self::IntegEdges,
     ];
+
+    /// Category for collapsible UI grouping.
+    #[inline]
+    pub const fn category(self) -> RuleCategory {
+        match self {
+            Self::LoudTarget | Self::PeakTrue | Self::PeakClip | Self::LoudUpHeadroom => {
+                RuleCategory::Loud
+            }
+            Self::DynPsr | Self::DynPlrDr | Self::DynMacro | Self::DynPlateau => RuleCategory::Dyn,
+            Self::ToneBalance
+            | Self::ToneTilt
+            | Self::ToneResonance
+            | Self::ToneSub
+            | Self::ToneBandlimit => RuleCategory::Tone,
+            Self::StereoMono | Self::StereoLowEnd | Self::StereoBalance => RuleCategory::Stereo,
+            Self::IntegDc | Self::IntegBits | Self::IntegClick | Self::IntegEdges => {
+                RuleCategory::Integ
+            }
+        }
+    }
 
     /// Machine-readable rule code.
     #[inline]

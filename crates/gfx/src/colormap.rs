@@ -43,6 +43,18 @@ impl Palette {
         }
     }
 
+    /// Cycle to the previous palette.
+    #[inline]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Inferno => Self::Mono,
+            Self::Cyan => Self::Inferno,
+            Self::Viridis => Self::Cyan,
+            Self::Plasma => Self::Viridis,
+            Self::Mono => Self::Plasma,
+        }
+    }
+
     /// Primary bright accent color matching this palette (for spectrum curve / active highlights).
     #[inline]
     pub const fn accent(self) -> Color {

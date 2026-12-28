@@ -6,6 +6,7 @@
 //! - Scalable 3D mesh quality (Low / Med / High / Ultra) with full orbit/pan/zoom navigation
 //! - Collapsed configuration popover (`[CFG]`) keeping the surface clutter-free
 
+use crate::link::{LinkRole, SlaveMode};
 use crate::story_ui::StoryViewState;
 use insigh_dsp::{
     AnalysisMode, AnalysisSnapshot, ChannelLayout, DecayRate, FftSize, FreqScale, LoudnessTarget,
@@ -18,6 +19,18 @@ use insigh_gfx::{
 use insigh_lint::{DeliveryProfile, LintProfile, ReferenceProfile};
 use std::collections::VecDeque;
 use truce::prelude::{Editor, PluginContext};
+
+/// Active settings tab inside the collapsible CFG popover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CfgTab {
+    /// Delivery, Reference, Link/Slave EQ, Export.
+    #[default]
+    Lint,
+    /// Transform mode, Mix, FFT, Window, Scale, Decay, Tone overlay.
+    Spec,
+    /// Color palette, smoothing, 3D mesh/wire/grid/gain, pause/reset.
+    View,
+}
 
 /// Active spectral view tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +94,17 @@ impl MeshQuality {
             Self::Ultra => Self::Low,
         }
     }
+
+    /// Cycle to the previous mesh quality level.
+    #[inline]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Low => Self::Ultra,
+            Self::Med => Self::Low,
+            Self::High => Self::Med,
+            Self::Ultra => Self::High,
+        }
+    }
 }
 
 /// Chart visual smoothing level.
@@ -113,6 +137,16 @@ impl ChartSmooth {
             Self::Fast => Self::Smooth,
             Self::Smooth => Self::Silky,
             Self::Silky => Self::Fast,
+        }
+    }
+
+    /// Cycle to the previous smoothing preset.
+    #[inline]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Fast => Self::Silky,
+            Self::Smooth => Self::Fast,
+            Self::Silky => Self::Smooth,
         }
     }
 }
@@ -168,6 +202,18 @@ pub struct AnalyzerView {
     panning_3d: bool,
     /// Whether the collapsible configuration menu is open (defaults to `false`).
     pub config_open: bool,
+    /// Active tab inside the configuration popover (`LINT` / `SPEC` / `VIEW`).
+    pub cfg_tab: CfgTab,
+    /// Overlay tonal-balance reference curve & ±3 dB band directly inside `SPEC` / `BOTH`.
+    pub show_tone_overlay: bool,
+    /// Multi-instance link role (`SOLO` / `MAIN` / `SLAVE`).
+    pub link_role: LinkRole,
+    /// Slave operating mode (`EQ MATCH` / `PRE TAP`).
+    pub slave_mode: SlaveMode,
+    /// Slave EQ match strength percentage (`0, 25, 50, 75, 100`).
+    pub match_strength_pct: u8,
+    /// Pre-chain ghost spectrum received from a linked Slave instance (when in `MAIN` mode).
+    pub slave_spectrum: Vec<f32>,
     /// Whether display updates are paused.
     pub paused: bool,
     /// Total dropped samples reported by the audio ring.
@@ -212,7 +258,7 @@ impl AnalyzerView {
             loudness_history: VecDeque::with_capacity(200),
             pending_rows: Vec::new(),
             target: LoudnessTarget::Ebu23,
-            tab: ViewTab::Spectrum,
+            tab: ViewTab::Story,
             camera,
             mesh_quality: MeshQuality::High,
             chart_smooth: ChartSmooth::Silky,
@@ -231,6 +277,12 @@ impl AnalyzerView {
             orbiting_3d: false,
             panning_3d: false,
             config_open: false,
+            cfg_tab: CfgTab::Lint,
+            show_tone_overlay: true,
+            link_role: LinkRole::Solo,
+            slave_mode: SlaveMode::EqMatch,
+            match_strength_pct: 50,
+            slave_spectrum: Vec::new(),
             paused: false,
             dropped_samples: 0,
             story_view: StoryViewState::new(),
@@ -288,6 +340,9 @@ impl AnalyzerView {
         }
         if self.paused {
             flags |= 1 << 2;
+        }
+        if self.show_tone_overlay {
+            flags |= 1 << 3;
         }
         crate::UiState {
             tab: match self.tab {
@@ -362,22 +417,30 @@ impl AnalyzerView {
             height_scale: self.camera.height_scale,
             delivery_profile: self.story_view.profile.delivery.to_u8(),
             reference_profile: self.story_view.profile.reference.to_u8(),
+            link_role: self.link_role.to_u8(),
+            slave_mode: self.slave_mode.to_u8(),
+            match_strength_pct: self.match_strength_pct,
         }
     }
 
     /// Restore GUI & analysis preferences from a saved [`crate::UiState`].
     pub fn apply_state(&mut self, st: crate::UiState) {
         self.tab = match st.tab {
+            0 => ViewTab::Spectrum,
             1 => ViewTab::Spectrogram2D,
             2 => ViewTab::Both,
             3 => ViewTab::Spectrogram3D,
             4 => ViewTab::Story,
-            _ => ViewTab::Spectrum,
+            _ => ViewTab::Story,
         };
         self.story_view.profile = LintProfile {
             delivery: DeliveryProfile::from_u8(st.delivery_profile),
             reference: ReferenceProfile::from_u8(st.reference_profile),
         };
+        self.link_role = LinkRole::from_u8(st.link_role);
+        self.slave_mode = SlaveMode::from_u8(st.slave_mode);
+        self.match_strength_pct = st.match_strength_pct.min(100);
+        self.show_tone_overlay = (st.flags & (1 << 3)) != 0 || st.flags == 0b010 || st.flags == 0b011;
         self.transform_mode = match st.transform_mode {
             1 => TransformMode::Cqt,
             2 => TransformMode::Psd,
@@ -622,14 +685,17 @@ impl App for AnalyzerView {
 
         d.draw_text("INSIGH", 10.0, 9.0, 8.0, Color::CYAN);
 
-        // Inline view tabs directly in the top bar
+        // Inline view tabs directly in the top bar: STORY (primary) | SPEC | 2D | BOTH | 3D
         let tab_y = 4.0;
         let tab_h = 18.0;
-        let t_spec = Rect::new(62.0, tab_y, 52.0, tab_h);
-        let t_2d = Rect::new(118.0, tab_y, 38.0, tab_h);
-        let t_both = Rect::new(160.0, tab_y, 52.0, tab_h);
-        let t_3d = Rect::new(216.0, tab_y, 38.0, tab_h);
-        let t_story = Rect::new(258.0, tab_y, 56.0, tab_h);
+        let t_story = Rect::new(62.0, tab_y, 56.0, tab_h);
+        let t_spec = Rect::new(122.0, tab_y, 50.0, tab_h);
+        let t_2d = Rect::new(176.0, tab_y, 36.0, tab_h);
+        let t_both = Rect::new(216.0, tab_y, 50.0, tab_h);
+        let t_3d = Rect::new(270.0, tab_y, 36.0, tab_h);
+        if d.tab(t_story, "STORY", self.tab == ViewTab::Story) {
+            self.tab = ViewTab::Story;
+        }
         if d.tab(t_spec, "SPEC", self.tab == ViewTab::Spectrum) {
             self.tab = ViewTab::Spectrum;
         }
@@ -642,25 +708,43 @@ impl App for AnalyzerView {
         if d.tab(t_3d, "3D", self.tab == ViewTab::Spectrogram3D) {
             self.tab = ViewTab::Spectrogram3D;
         }
-        if d.tab(t_story, "STORY", self.tab == ViewTab::Story) {
-            self.tab = ViewTab::Story;
+
+        // Link role quick badge + status info + collapsed config toggle on the right
+        let cfg_btn = Rect::new(w - 54.0, tab_y, 46.0, tab_h);
+        let link_lbl = match self.link_role {
+            LinkRole::Solo => "SOLO".to_owned(),
+            LinkRole::Main => "MAIN".to_owned(),
+            LinkRole::Slave => match self.slave_mode {
+                SlaveMode::EqMatch => format!("SLV EQ {}%", self.match_strength_pct),
+                SlaveMode::Tap => "SLV TAP".to_owned(),
+            },
+        };
+        let link_w = (link_lbl.len() as f32 * 6.0 + 10.0).max(46.0);
+        let link_btn = Rect::new(cfg_btn.x - link_w - 6.0, tab_y, link_w, tab_h);
+        match d.cycle_button(link_btn, &link_lbl) {
+            1 => self.link_role = self.link_role.next(),
+            -1 => self.link_role = self.link_role.prev(),
+            _ => {}
+        }
+        if self.link_role != LinkRole::Solo {
+            let rim = if self.link_role == LinkRole::Main {
+                Color::CYAN
+            } else {
+                Color::AMBER
+            };
+            d.draw_rectangle_lines(link_btn, 1.0, rim);
         }
 
-        // Subtle status info + collapsed config toggle on the right
-        let cfg_btn = Rect::new(w - 54.0, tab_y, 46.0, tab_h);
         let status = format!(
-            "{} {}CH {}K 0L",
+            "{} {}CH {}K",
             self.snapshot.layout.label(),
             self.snapshot.channels,
             (self.snapshot.sample_rate / 1000.0).round() as u32
         );
-        d.draw_text(
-            &status,
-            cfg_btn.x - (status.len() as f32 * 6.0) - 12.0,
-            9.0,
-            8.0,
-            Color::MUTED,
-        );
+        let status_x = link_btn.x - (status.len() as f32 * 6.0) - 10.0;
+        if status_x > t_3d.x + t_3d.w + 8.0 {
+            d.draw_text(&status, status_x, 9.0, 8.0, Color::MUTED);
+        }
         if d.tab(cfg_btn, if self.config_open { "CFG-" } else { "CFG+" }, self.config_open) {
             self.config_open = !self.config_open;
         }
@@ -757,6 +841,55 @@ impl App for AnalyzerView {
                         self.palette,
                     );
                     d.draw_line_strip(&self.hold_pts, 1.0, Color::rgba(245, 190, 65, 155));
+
+                    // Tonal Balance Reference Curve + ±3 dB target band overlay directly inside SPEC
+                    if self.show_tone_overlay {
+                        let ref_prof = self.story_view.profile.reference;
+                        let tilt = ref_prof.target_tilt_db_per_oct();
+                        // Anchor reference curve near the current 1 kHz energy so it floats musically on the signal
+                        let u_1k = freq_to_norm(1000.0, min_f, max_f, self.freq_scale);
+                        let mid_idx = ((u_1k * n).round() as usize).min(self.smooth_bins.len() - 1);
+                        let anchor_db = (-96.0 + self.smooth_bins[mid_idx] * 96.0).clamp(-64.0, -14.0);
+                        let steps = 48usize;
+                        let mut ref_mid = Vec::with_capacity(steps);
+                        let mut ref_hi = Vec::with_capacity(steps);
+                        let mut ref_lo = Vec::with_capacity(steps);
+                        for k in 0..steps {
+                            let u = k as f32 / (steps - 1) as f32;
+                            let f = norm_to_freq(u, min_f, max_f, self.freq_scale).max(20.0);
+                            let db = anchor_db + tilt * (f / 1000.0).log2();
+                            let to_y = |v_db: f32| -> f32 {
+                                let norm = ((v_db + 96.0) / 96.0).clamp(0.0, 1.0);
+                                plot.y + 8.0 + plot_inner_h * (1.0 - norm)
+                            };
+                            let px = plot.x + u * plot.w;
+                            ref_mid.push(Vec2::new(px, to_y(db)));
+                            ref_hi.push(Vec2::new(px, to_y(db + 3.0)));
+                            ref_lo.push(Vec2::new(px, to_y(db - 3.0)));
+                        }
+                        d.draw_line_strip(&ref_hi, 1.0, Color::rgba(90, 215, 150, 75));
+                        d.draw_line_strip(&ref_lo, 1.0, Color::rgba(90, 215, 150, 75));
+                        d.draw_line_strip(&ref_mid, 1.2, Color::rgba(110, 230, 165, 155));
+                        d.draw_text(
+                            &format!("REF: {}", ref_prof.label()),
+                            plot.x + plot.w - 134.0,
+                            plot.y + 10.0,
+                            8.0,
+                            Color::rgba(110, 230, 165, 195),
+                        );
+                    }
+
+                    // Pre-chain Slave ghost curve when in MAIN mode
+                    if self.link_role == LinkRole::Main && self.slave_spectrum.len() >= 2 {
+                        let sn = (self.slave_spectrum.len() - 1) as f32;
+                        let mut ghost = Vec::with_capacity(self.slave_spectrum.len());
+                        for (i, &mag) in self.slave_spectrum.iter().enumerate() {
+                            let x = plot.x + (i as f32 / sn) * plot.w;
+                            let y = plot.y + 8.0 + plot_inner_h * (1.0 - mag.clamp(0.0, 1.0));
+                            ghost.push(Vec2::new(x, y));
+                        }
+                        d.draw_line_strip(&ghost, 1.1, Color::rgba(190, 165, 255, 140));
+                    }
                 }
 
                 // Live hover cursor crosshair + exact Freq / Note / dB readout
@@ -1054,16 +1187,25 @@ impl App for AnalyzerView {
                     self.camera.preset_side();
                 }
                 let q_lbl = self.mesh_quality.label();
-                if d.button(Rect::new(nx + 152.0, ny, 44.0, 17.0), q_lbl) {
-                    self.set_mesh_quality(self.mesh_quality.next());
+                match d.cycle_button(Rect::new(nx + 152.0, ny, 44.0, 17.0), q_lbl) {
+                    1 => self.set_mesh_quality(self.mesh_quality.next()),
+                    -1 => self.set_mesh_quality(self.mesh_quality.prev()),
+                    _ => {}
                 }
-                if d.button(Rect::new(nx + 199.0, ny, 34.0, 17.0), self.freq_scale.label()) {
+                if d.cycle_button(Rect::new(nx + 199.0, ny, 34.0, 17.0), self.freq_scale.label()) != 0 {
                     self.freq_scale = self.freq_scale.toggle();
                     self.pending_freq_scale = Some(self.freq_scale);
                 }
-                if d.button(Rect::new(nx + 236.0, ny, 56.0, 17.0), self.palette.label()) {
-                    self.palette = self.palette.next();
-                    self.camera.palette = self.palette;
+                match d.cycle_button(Rect::new(nx + 236.0, ny, 56.0, 17.0), self.palette.label()) {
+                    1 => {
+                        self.palette = self.palette.next();
+                        self.camera.palette = self.palette;
+                    }
+                    -1 => {
+                        self.palette = self.palette.prev();
+                        self.camera.palette = self.palette;
+                    }
+                    _ => {}
                 }
                 let hint = format!(
                     "{}X{}  L:ORB R:PAN WHL:ZM",
@@ -1247,128 +1389,289 @@ impl App for AnalyzerView {
         d.draw_text(&vs_tag, corr_bar.x, corr_bar.y + 11.0, 8.0, Color::MUTED);
         } // end non-Story right rail
 
-        // --- Collapsible Configuration Popover (closed by default) ---
+        // --- Concise 3-Tab Configuration Popover (LINT | SPEC | VIEW; L-click next, R-click prev) ---
         if self.config_open {
-            let pop_w = 216.0;
-            let pop_h = 424.0;
+            let pop_w = 224.0;
+            let pop_h = 224.0;
             let pop = Rect::new(w - pop_w - 8.0, top_h + 6.0, pop_w, pop_h);
-            d.draw_rectangle_rec(pop, Color::rgba(20, 22, 30, 246));
+            d.draw_rectangle_rec(pop, Color::rgba(18, 20, 28, 248));
             d.draw_rectangle_lines(pop, 1.0, self.palette.accent());
 
-            let mut cy = pop.y + 8.0;
             let lx = pop.x + 8.0;
             let bw = pop.w - 16.0;
-            d.draw_text("CONFIGURATION", lx, cy, 8.0, self.palette.accent());
-            cy += 14.0;
+            let mut cy = pop.y + 8.0;
 
-            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("MODE: {}", self.transform_mode.label())) {
-                self.transform_mode = self.transform_mode.next();
-                self.pending_transform_mode = Some(self.transform_mode);
+            // 3 category tabs
+            let tw = (bw - 6.0) / 3.0;
+            if d.tab(Rect::new(lx, cy, tw, 18.0), "LINT", self.cfg_tab == CfgTab::Lint) {
+                self.cfg_tab = CfgTab::Lint;
             }
-            cy += 22.0;
-
-            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("MIX: {}", self.analysis_mode.label())) {
-                self.analysis_mode = self.analysis_mode.next();
-                self.pending_analysis_mode = Some(self.analysis_mode);
+            if d.tab(Rect::new(lx + tw + 3.0, cy, tw, 18.0), "SPEC", self.cfg_tab == CfgTab::Spec) {
+                self.cfg_tab = CfgTab::Spec;
             }
-            cy += 22.0;
-
-            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("WIN: {}", self.window_kind.label())) {
-                self.window_kind = self.window_kind.next();
-                self.pending_fft_config = Some((self.fft_size, self.window_kind));
-            }
-            cy += 22.0;
-
-            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("FFT: {}", self.fft_size.label())) {
-                self.fft_size = self.fft_size.next();
-                self.pending_fft_config = Some((self.fft_size, self.window_kind));
-            }
-            cy += 22.0;
-
-            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("TARGET: {}", self.target.label())) {
-                self.target = self.target.next();
-            }
-            cy += 22.0;
-
-            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("SCALE: {}", self.freq_scale.label())) {
-                self.freq_scale = self.freq_scale.toggle();
-                self.pending_freq_scale = Some(self.freq_scale);
-            }
-            cy += 22.0;
-
-            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("DECAY: {}", self.decay_rate.label())) {
-                self.decay_rate = self.decay_rate.next();
-                self.pending_decay_rate = Some(self.decay_rate);
-            }
-            cy += 22.0;
-
-            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("COLOR: {}", self.palette.label())) {
-                self.palette = self.palette.next();
-                self.camera.palette = self.palette;
-            }
-            cy += 22.0;
-
-            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("SMOOTH: {}", self.chart_smooth.label())) {
-                self.chart_smooth = self.chart_smooth.next();
-            }
-            cy += 22.0;
-
-            if d.button(Rect::new(lx, cy, bw, 19.0), &format!("3D MESH: {}", self.mesh_quality.label())) {
-                self.set_mesh_quality(self.mesh_quality.next());
-            }
-            cy += 22.0;
-
-            let half = (bw - 4.0) * 0.5;
-            if d.button(Rect::new(lx, cy, half, 19.0), if self.camera.show_wireframe { "WIRE: ON" } else { "WIRE: OFF" }) {
-                self.camera.show_wireframe = !self.camera.show_wireframe;
-            }
-            if d.button(Rect::new(lx + half + 4.0, cy, half, 19.0), if self.camera.show_grid { "GRID: ON" } else { "GRID: OFF" }) {
-                self.camera.show_grid = !self.camera.show_grid;
-            }
-            cy += 22.0;
-
-            if d.button(Rect::new(lx, cy, half, 19.0), "GAIN -") {
-                self.camera.height_scale = (self.camera.height_scale - 0.10).max(0.20);
-            }
-            if d.button(Rect::new(lx + half + 4.0, cy, half, 19.0), "GAIN +") {
-                self.camera.height_scale = (self.camera.height_scale + 0.10).min(1.20);
-            }
-            cy += 22.0;
-
-            if d.button(Rect::new(lx, cy, half, 19.0), if self.paused { "RESUME" } else { "PAUSE" }) {
-                self.paused = !self.paused;
-            }
-            if d.button(Rect::new(lx + half + 4.0, cy, half, 19.0), "RESET") {
-                self.clear_history();
-                self.pending_reset = true;
-                self.camera.preset_iso();
-            }
-            cy += 22.0;
-
-            if d.button(
-                Rect::new(lx, cy, bw, 19.0),
-                &format!("DLV: {}", self.story_view.profile.delivery.label()),
-            ) {
-                self.story_view.profile.delivery = self.story_view.profile.delivery.next();
-                self.pending_lint_profile = Some(self.story_view.profile);
-            }
-            cy += 22.0;
-
-            if d.button(
-                Rect::new(lx, cy, bw, 19.0),
-                &format!("REF: {}", self.story_view.profile.reference.label()),
-            ) {
-                self.story_view.profile.reference = self.story_view.profile.reference.next();
-                self.pending_lint_profile = Some(self.story_view.profile);
-            }
-            cy += 22.0;
-
-            if d.button(Rect::new(lx, cy, bw, 19.0), "EXPORT JSON REPORT") {
-                self.pending_export = true;
+            if d.tab(Rect::new(lx + (tw + 3.0) * 2.0, cy, tw, 18.0), "VIEW", self.cfg_tab == CfgTab::View) {
+                self.cfg_tab = CfgTab::View;
             }
             cy += 24.0;
+            let half = (bw - 4.0) * 0.5;
 
-            d.draw_text("CLICK CFG- TO COLLAPSE", lx, cy, 8.0, Color::MUTED);
+            match self.cfg_tab {
+                CfgTab::Lint => {
+                    match d.cycle_button(
+                        Rect::new(lx, cy, bw, 20.0),
+                        &format!("DLV: {}", self.story_view.profile.delivery.label()),
+                    ) {
+                        1 => {
+                            self.story_view.profile.delivery = self.story_view.profile.delivery.next();
+                            self.pending_lint_profile = Some(self.story_view.profile);
+                        }
+                        -1 => {
+                            self.story_view.profile.delivery = self.story_view.profile.delivery.prev();
+                            self.pending_lint_profile = Some(self.story_view.profile);
+                        }
+                        _ => {}
+                    }
+                    cy += 24.0;
+
+                    match d.cycle_button(
+                        Rect::new(lx, cy, bw, 20.0),
+                        &format!("REF: {}", self.story_view.profile.reference.label()),
+                    ) {
+                        1 => {
+                            self.story_view.profile.reference = self.story_view.profile.reference.next();
+                            self.pending_lint_profile = Some(self.story_view.profile);
+                        }
+                        -1 => {
+                            self.story_view.profile.reference = self.story_view.profile.reference.prev();
+                            self.pending_lint_profile = Some(self.story_view.profile);
+                        }
+                        _ => {}
+                    }
+                    cy += 24.0;
+
+                    match d.cycle_button(
+                        Rect::new(lx, cy, bw, 20.0),
+                        &format!("LINK: {}", self.link_role.label()),
+                    ) {
+                        1 => self.link_role = self.link_role.next(),
+                        -1 => self.link_role = self.link_role.prev(),
+                        _ => {}
+                    }
+                    cy += 24.0;
+
+                    if d.cycle_button(
+                        Rect::new(lx, cy, half, 20.0),
+                        self.slave_mode.label(),
+                    ) != 0
+                    {
+                        self.slave_mode = self.slave_mode.toggle();
+                    }
+                    match d.cycle_button(
+                        Rect::new(lx + half + 4.0, cy, half, 20.0),
+                        &format!("MATCH {}%", self.match_strength_pct),
+                    ) {
+                        1 => self.match_strength_pct = (self.match_strength_pct + 25) % 125,
+                        -1 => {
+                            self.match_strength_pct = if self.match_strength_pct == 0 {
+                                100
+                            } else {
+                                self.match_strength_pct.saturating_sub(25)
+                            };
+                        }
+                        _ => {}
+                    }
+                    cy += 24.0;
+
+                    match d.cycle_button(
+                        Rect::new(lx, cy, bw, 20.0),
+                        &format!("METER TGT: {}", self.target.label()),
+                    ) {
+                        1 => self.target = self.target.next(),
+                        -1 => self.target = self.target.prev(),
+                        _ => {}
+                    }
+                    cy += 24.0;
+
+                    if d.button(Rect::new(lx, cy, half, 20.0), "EXPORT JSON") {
+                        self.pending_export = true;
+                    }
+                    if d.button(Rect::new(lx + half + 4.0, cy, half, 20.0), "RESET") {
+                        self.clear_history();
+                        self.pending_reset = true;
+                    }
+                }
+                CfgTab::Spec => {
+                    match d.cycle_button(
+                        Rect::new(lx, cy, bw, 20.0),
+                        &format!("MODE: {}", self.transform_mode.label()),
+                    ) {
+                        1 => {
+                            self.transform_mode = self.transform_mode.next();
+                            self.pending_transform_mode = Some(self.transform_mode);
+                        }
+                        -1 => {
+                            self.transform_mode = self.transform_mode.prev();
+                            self.pending_transform_mode = Some(self.transform_mode);
+                        }
+                        _ => {}
+                    }
+                    cy += 24.0;
+
+                    match d.cycle_button(
+                        Rect::new(lx, cy, bw, 20.0),
+                        &format!("MIX: {}", self.analysis_mode.label()),
+                    ) {
+                        1 => {
+                            self.analysis_mode = self.analysis_mode.next();
+                            self.pending_analysis_mode = Some(self.analysis_mode);
+                        }
+                        -1 => {
+                            self.analysis_mode = self.analysis_mode.prev();
+                            self.pending_analysis_mode = Some(self.analysis_mode);
+                        }
+                        _ => {}
+                    }
+                    cy += 24.0;
+
+                    match d.cycle_button(
+                        Rect::new(lx, cy, half, 20.0),
+                        &format!("FFT:{}", self.fft_size.label()),
+                    ) {
+                        1 => {
+                            self.fft_size = self.fft_size.next();
+                            self.pending_fft_config = Some((self.fft_size, self.window_kind));
+                        }
+                        -1 => {
+                            self.fft_size = self.fft_size.prev();
+                            self.pending_fft_config = Some((self.fft_size, self.window_kind));
+                        }
+                        _ => {}
+                    }
+                    match d.cycle_button(
+                        Rect::new(lx + half + 4.0, cy, half, 20.0),
+                        self.window_kind.label(),
+                    ) {
+                        1 => {
+                            self.window_kind = self.window_kind.next();
+                            self.pending_fft_config = Some((self.fft_size, self.window_kind));
+                        }
+                        -1 => {
+                            self.window_kind = self.window_kind.prev();
+                            self.pending_fft_config = Some((self.fft_size, self.window_kind));
+                        }
+                        _ => {}
+                    }
+                    cy += 24.0;
+
+                    if d.cycle_button(
+                        Rect::new(lx, cy, half, 20.0),
+                        &format!("SCALE:{}", self.freq_scale.label()),
+                    ) != 0
+                    {
+                        self.freq_scale = self.freq_scale.toggle();
+                        self.pending_freq_scale = Some(self.freq_scale);
+                    }
+                    match d.cycle_button(
+                        Rect::new(lx + half + 4.0, cy, half, 20.0),
+                        &format!("DEC:{}", self.decay_rate.label()),
+                    ) {
+                        1 => {
+                            self.decay_rate = self.decay_rate.next();
+                            self.pending_decay_rate = Some(self.decay_rate);
+                        }
+                        -1 => {
+                            self.decay_rate = self.decay_rate.prev();
+                            self.pending_decay_rate = Some(self.decay_rate);
+                        }
+                        _ => {}
+                    }
+                    cy += 24.0;
+
+                    if d.cycle_button(
+                        Rect::new(lx, cy, bw, 20.0),
+                        if self.show_tone_overlay {
+                            "TONE OVERLAY: ON"
+                        } else {
+                            "TONE OVERLAY: OFF"
+                        },
+                    ) != 0
+                    {
+                        self.show_tone_overlay = !self.show_tone_overlay;
+                    }
+                }
+                CfgTab::View => {
+                    match d.cycle_button(
+                        Rect::new(lx, cy, bw, 20.0),
+                        &format!("COLOR: {}", self.palette.label()),
+                    ) {
+                        1 => {
+                            self.palette = self.palette.next();
+                            self.camera.palette = self.palette;
+                        }
+                        -1 => {
+                            self.palette = self.palette.prev();
+                            self.camera.palette = self.palette;
+                        }
+                        _ => {}
+                    }
+                    cy += 24.0;
+
+                    match d.cycle_button(
+                        Rect::new(lx, cy, bw, 20.0),
+                        &format!("SMOOTH: {}", self.chart_smooth.label()),
+                    ) {
+                        1 => self.chart_smooth = self.chart_smooth.next(),
+                        -1 => self.chart_smooth = self.chart_smooth.prev(),
+                        _ => {}
+                    }
+                    cy += 24.0;
+
+                    match d.cycle_button(
+                        Rect::new(lx, cy, bw, 20.0),
+                        &format!("3D MESH: {}", self.mesh_quality.label()),
+                    ) {
+                        1 => self.set_mesh_quality(self.mesh_quality.next()),
+                        -1 => self.set_mesh_quality(self.mesh_quality.prev()),
+                        _ => {}
+                    }
+                    cy += 24.0;
+
+                    if d.cycle_button(
+                        Rect::new(lx, cy, half, 20.0),
+                        if self.camera.show_wireframe { "WIRE: ON" } else { "WIRE: OFF" },
+                    ) != 0
+                    {
+                        self.camera.show_wireframe = !self.camera.show_wireframe;
+                    }
+                    if d.cycle_button(
+                        Rect::new(lx + half + 4.0, cy, half, 20.0),
+                        if self.camera.show_grid { "GRID: ON" } else { "GRID: OFF" },
+                    ) != 0
+                    {
+                        self.camera.show_grid = !self.camera.show_grid;
+                    }
+                    cy += 24.0;
+
+                    if d.button(Rect::new(lx, cy, half, 20.0), "3D GAIN -") {
+                        self.camera.height_scale = (self.camera.height_scale - 0.10).max(0.20);
+                    }
+                    if d.button(Rect::new(lx + half + 4.0, cy, half, 20.0), "3D GAIN +") {
+                        self.camera.height_scale = (self.camera.height_scale + 0.10).min(1.20);
+                    }
+                    cy += 24.0;
+
+                    if d.button(Rect::new(lx, cy, half, 20.0), if self.paused { "RESUME" } else { "PAUSE" }) {
+                        self.paused = !self.paused;
+                    }
+                    if d.button(Rect::new(lx + half + 4.0, cy, half, 20.0), "RESET VIEW") {
+                        self.clear_history();
+                        self.pending_reset = true;
+                        self.camera.preset_iso();
+                    }
+                }
+            }
+
+            d.draw_text("L:NEXT  R:PREV  CFG-:CLOSE", lx, pop.y + pop.h - 14.0, 8.0, Color::MUTED);
         }
     }
 }

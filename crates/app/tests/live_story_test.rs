@@ -38,7 +38,12 @@ fn live_worker_populates_story_store() {
         Insigh::process(&mut state, &params, &mut buf, &events, &mut pcx);
     }
 
-    std::thread::sleep(Duration::from_millis(250));
+    for _ in 0..40 {
+        if state.hub.story.lock().unwrap().slots.len() >= 15 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
     let st = state.hub.story.lock().unwrap();
     println!(
         "slots={} waves={} version={} duration_s={:.2} I={:.2} findings={}",

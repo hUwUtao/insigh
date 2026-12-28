@@ -61,6 +61,16 @@ impl LoudnessTarget {
             Self::Atsc24 => Self::Ebu23,
         }
     }
+
+    /// Cycle to the previous target preset.
+    #[inline]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Ebu23 => Self::Atsc24,
+            Self::Streaming14 => Self::Ebu23,
+            Self::Atsc24 => Self::Streaming14,
+        }
+    }
 }
 
 /// Instantaneous loudness readout snapshot.

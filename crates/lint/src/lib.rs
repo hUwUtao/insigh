@@ -15,7 +15,7 @@ pub mod store;
 
 pub use json::{cache_reports_dir, export_to_cache, to_json};
 pub use profile::{DeliveryProfile, LintProfile, ReferenceProfile};
-pub use rules::{CheckStatus, Finding, RuleId, RuleScore, Severity};
+pub use rules::{CheckStatus, Finding, RuleCategory, RuleId, RuleScore, Severity};
 pub use sections::{EnergyTier, EventKind, Section, TimelineEvent};
 pub use store::{LintReport, MAX_SLOTS, MAX_WAVES, StoryStore, TakeSummary};
 pub use story::{StoryLine, fmt_time};

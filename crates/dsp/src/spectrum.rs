@@ -60,6 +60,18 @@ impl FftSize {
             Self::N32768 => Self::N2048,
         }
     }
+
+    /// Cycle to the previous FFT size.
+    #[inline]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::N2048 => Self::N32768,
+            Self::N4096 => Self::N2048,
+            Self::N8192 => Self::N4096,
+            Self::N16384 => Self::N8192,
+            Self::N32768 => Self::N16384,
+        }
+    }
 }
 
 /// Frequency axis mapping for spectrum and spectrogram displays.
@@ -139,6 +151,17 @@ impl DecayRate {
             Self::VerySlow => Self::Fast,
         }
     }
+
+    /// Cycle to the previous decay rate.
+    #[inline]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Fast => Self::VerySlow,
+            Self::Medium => Self::Fast,
+            Self::Slow => Self::Medium,
+            Self::VerySlow => Self::Slow,
+        }
+    }
 }
 
 /// FFT window function.
@@ -175,6 +198,17 @@ impl WindowKind {
             Self::Hamming => Self::BlackmanHarris,
             Self::BlackmanHarris => Self::FlatTop,
             Self::FlatTop => Self::Hann,
+        }
+    }
+
+    /// Cycle to the previous window function.
+    #[inline]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Hann => Self::FlatTop,
+            Self::Hamming => Self::Hann,
+            Self::BlackmanHarris => Self::Hamming,
+            Self::FlatTop => Self::BlackmanHarris,
         }
     }
 }
@@ -215,6 +249,17 @@ impl TransformMode {
             Self::Harmonic => Self::Fft,
         }
     }
+
+    /// Cycle to the previous Fourier / spectral transform mode.
+    #[inline]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Fft => Self::Harmonic,
+            Self::Cqt => Self::Fft,
+            Self::Psd => Self::Cqt,
+            Self::Harmonic => Self::Psd,
+        }
+    }
 }
 
 /// Multi-channel downmix mode for spectral analysis.
@@ -251,6 +296,17 @@ impl AnalysisMode {
             Self::Mid => Self::Side,
             Self::Side => Self::Peak,
             Self::Peak => Self::Mono,
+        }
+    }
+
+    /// Cycle to the previous analysis mode.
+    #[inline]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Mono => Self::Peak,
+            Self::Mid => Self::Mono,
+            Self::Side => Self::Mid,
+            Self::Peak => Self::Side,
         }
     }
 }

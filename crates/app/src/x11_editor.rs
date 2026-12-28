@@ -756,7 +756,10 @@ fn run_x11_loop(
                                 draw.input.left_pressed = true;
                             }
                             2 => draw.input.middle_down = true,
-                            3 => draw.input.right_down = true,
+                            3 => {
+                                draw.input.right_down = true;
+                                draw.input.right_pressed = true;
+                            }
                             4 => draw.input.wheel += 1.0,
                             5 => draw.input.wheel -= 1.0,
                             _ => {}
@@ -852,6 +855,16 @@ fn run_x11_loop(
             }
             if let Ok(st) = hub.story.try_lock() {
                 view.story_view.sync_from(&st);
+            }
+            // Push link role/mode/strength lock-free to audio/worker threads & read Slave ghost curve if MAIN
+            hub.link_role.store(view.link_role.to_u8(), Ordering::Release);
+            hub.slave_mode.store(view.slave_mode.to_u8(), Ordering::Release);
+            hub.match_strength_pct
+                .store(view.match_strength_pct, Ordering::Release);
+            if view.link_role == crate::link::LinkRole::Main {
+                crate::link::global_link_bus().read_slave_spectrum(&mut view.slave_spectrum);
+            } else {
+                view.slave_spectrum.clear();
             }
             view.dropped_samples = hub.dropped_samples.load(Ordering::Relaxed);
 

@@ -7,6 +7,7 @@
 //!   and Ambisonics (IEM / ACN-SN3D: FOA 4ch, SOA 9ch, TOA 16ch).
 //! - UI: `insigh-gfx` raylib-style immediate-mode interface.
 
+pub mod link;
 pub mod shared;
 pub mod story_ui;
 pub mod ui;
@@ -35,6 +36,7 @@ fn lookup_hub(key: usize) -> Option<Arc<SharedHub>> {
     hub_registry().lock().ok()?.get(&key).cloned()
 }
 
+use crate::link::{LinkRole, MatchEq, SlaveMode, global_link_bus};
 use insigh_dsp::{
     AnalysisSnapshot, Analyzer, AnalyzerConfig, ChannelLayout, Outputs, Slot, SpectrumFrame,
     SpectrogramRow, VecPoint, WavePeak,
@@ -42,7 +44,7 @@ use insigh_dsp::{
 use insigh_lint::{DeliveryProfile, LintEngine, LintProfile, ReferenceProfile, StoryStore, export_to_cache};
 use insigh_rt::{Consumer, Producer, TripleConsumer, TripleProducer, ring, triple_buffer};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use truce::prelude::*;
 
@@ -124,12 +126,18 @@ pub struct UiState {
     pub delivery_profile: u8,
     /// Tonal reference profile index (0=Commercial45 .. 3=Acoustic).
     pub reference_profile: u8,
+    /// Multi-instance link role (0=Solo, 1=Main, 2=Slave).
+    pub link_role: u8,
+    /// Slave operating mode (0=EqMatch, 1=PreTap).
+    pub slave_mode: u8,
+    /// Slave EQ match strength percentage (0, 25, 50, 75, 100).
+    pub match_strength_pct: u8,
 }
 
 impl Default for UiState {
     fn default() -> Self {
         Self {
-            tab: 0,
+            tab: 4,            // STORY is the primary main mode
             transform_mode: 0,
             analysis_mode: 0,
             window_kind: 0,
@@ -140,13 +148,16 @@ impl Default for UiState {
             target: 0,         // EBU -23
             chart_smooth: 2,   // Silky
             mesh_quality: 2,   // High
-            flags: 0b010,      // grid ON, wireframe OFF (solid + crease highlight)
+            flags: 0b1010,     // grid ON, wireframe OFF, tone overlay ON
             yaw: -0.55,
             pitch: 0.48,
             distance: 1.72,
             height_scale: 0.58,
             delivery_profile: 0,
             reference_profile: 0,
+            link_role: 0,
+            slave_mode: 0,
+            match_strength_pct: 50,
         }
     }
 }
@@ -157,7 +168,7 @@ impl UiState {
 
     /// Encode to a compact versioned byte blob for `PluginLogic::save_state`.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + 1 + 12 + 16 + 2);
+        let mut out = Vec::with_capacity(4 + 1 + 12 + 16 + 5);
         out.extend_from_slice(Self::MAGIC);
         out.push(Self::VERSION);
         out.push(self.tab);
@@ -178,6 +189,9 @@ impl UiState {
         out.extend_from_slice(&self.height_scale.to_le_bytes());
         out.push(self.delivery_profile);
         out.push(self.reference_profile);
+        out.push(self.link_role);
+        out.push(self.slave_mode);
+        out.push(self.match_strength_pct);
         out
     }
 
@@ -194,6 +208,11 @@ impl UiState {
             (bytes[33], bytes[34])
         } else {
             (0, 0)
+        };
+        let (link_role, slave_mode, match_strength_pct) = if bytes.len() >= 38 {
+            (bytes[35], bytes[36], bytes[37])
+        } else {
+            (0, 0, 50)
         };
         Some(Self {
             tab: bytes[5],
@@ -214,6 +233,9 @@ impl UiState {
             height_scale: read_f32(29),
             delivery_profile,
             reference_profile,
+            link_role,
+            slave_mode,
+            match_strength_pct,
         })
     }
 }
@@ -240,6 +262,12 @@ pub struct SharedHub {
     pub reset_requested: Arc<AtomicBool>,
     /// Monotonic epoch incremented on every playback-start reset so UI clears sparkline/buffers immediately.
     pub take_epoch: Arc<AtomicU64>,
+    /// Multi-instance link role (0=Solo, 1=Main, 2=Slave), lock-free for audio & worker threads.
+    pub link_role: Arc<AtomicU8>,
+    /// Slave operating mode (0=EqMatch, 1=Tap), lock-free for audio thread.
+    pub slave_mode: Arc<AtomicU8>,
+    /// Slave EQ match strength percentage (0..=100), lock-free for audio thread.
+    pub match_strength_pct: Arc<AtomicU8>,
     /// Audio-thread ring drop counter.
     pub dropped_samples: AtomicU64,
 }
@@ -258,6 +286,7 @@ pub struct Insigh {
     channels: usize,
     layout: ChannelLayout,
     was_playing: bool,
+    match_eq: MatchEq,
     audio_tx: Producer<f32>,
     interleave_buf: Vec<f32>,
     offline_analyzer: Analyzer,
@@ -286,6 +315,7 @@ impl Insigh {
         story: Arc<std::sync::Mutex<StoryStore>>,
         requested_channels: Arc<AtomicUsize>,
         reset_requested: Arc<AtomicBool>,
+        link_role: Arc<AtomicU8>,
         stop: Arc<AtomicBool>,
     ) -> JoinHandle<()> {
         thread::Builder::new()
@@ -397,6 +427,14 @@ impl Insigh {
 
                     let mut read_any = false;
                     loop {
+                        if reset_requested.swap(false, Ordering::AcqRel) {
+                            while audio_rx.pop_slice(&mut chunk) > 0 {}
+                            analyzer.reset_integrated();
+                            if let Ok(mut st) = story.lock() {
+                                st.reset(cur_sr, cur_ch);
+                            }
+                            break;
+                        }
                         let avail = audio_rx.pop_slice(&mut chunk);
                         if avail == 0 {
                             break;
@@ -457,10 +495,22 @@ impl Insigh {
                                 }
                                 if need_lint {
                                     LintEngine::evaluate(&mut st);
+                                    if LinkRole::from_u8(link_role.load(Ordering::Acquire))
+                                        == LinkRole::Main
+                                    {
+                                        let mut corr = [0.0f32; insigh_dsp::MACRO_BANDS];
+                                        for (b, c) in corr.iter_mut().enumerate() {
+                                            *c = (-st.report.summary.bands_dev_db[b]).clamp(-6.0, 6.0);
+                                        }
+                                        global_link_bus().publish_main_eq(corr);
+                                    }
                                 }
                             }
                         }
                         if spec.seq != prev_seq {
+                            if LinkRole::from_u8(link_role.load(Ordering::Acquire)) == LinkRole::Slave {
+                                global_link_bus().publish_slave_spectrum(&spec.bins);
+                            }
                             let slot = spec_tx.input_mut();
                             if slot.bins.len() != spec.bins.len() {
                                 slot.bins.resize(spec.bins.len(), 0.0);
@@ -507,6 +557,7 @@ impl Default for Insigh {
             channels: 2,
             layout: ChannelLayout::Stereo,
             was_playing: false,
+            match_eq: MatchEq::new(),
             audio_tx,
             interleave_buf: Vec::new(),
             offline_analyzer: Analyzer::new(),
@@ -527,6 +578,9 @@ impl Default for Insigh {
                 requested_channels: Arc::new(AtomicUsize::new(0)),
                 reset_requested: Arc::new(AtomicBool::new(false)),
                 take_epoch: Arc::new(AtomicU64::new(0)),
+                link_role: Arc::new(AtomicU8::new(0)),
+                slave_mode: Arc::new(AtomicU8::new(0)),
+                match_strength_pct: Arc::new(AtomicU8::new(50)),
                 dropped_samples: AtomicU64::new(0),
             }),
         }
@@ -587,6 +641,9 @@ impl PluginLogic for Insigh {
         let requested_channels = Arc::new(AtomicUsize::new(0));
         let reset_requested = Arc::new(AtomicBool::new(false));
         let take_epoch = Arc::new(AtomicU64::new(0));
+        let link_role = Arc::new(AtomicU8::new(0));
+        let slave_mode = Arc::new(AtomicU8::new(0));
+        let match_strength_pct = Arc::new(AtomicU8::new(50));
         let stop = Arc::new(AtomicBool::new(false));
         let worker = Self::spawn_worker(
             48_000.0,
@@ -601,6 +658,7 @@ impl PluginLogic for Insigh {
             Arc::clone(&story),
             Arc::clone(&requested_channels),
             Arc::clone(&reset_requested),
+            Arc::clone(&link_role),
             Arc::clone(&stop),
         );
 
@@ -615,6 +673,9 @@ impl PluginLogic for Insigh {
             requested_channels,
             reset_requested,
             take_epoch,
+            link_role,
+            slave_mode,
+            match_strength_pct,
             dropped_samples: AtomicU64::new(0),
         });
         register_hub(params as *const InsighParams as usize, Arc::clone(&hub));
@@ -627,6 +688,7 @@ impl PluginLogic for Insigh {
             channels: 2,
             layout: ChannelLayout::Stereo,
             was_playing: false,
+            match_eq: MatchEq::new(),
             audio_tx,
             interleave_buf: vec![0.0; 4096 * 16],
             offline_analyzer,
@@ -642,6 +704,7 @@ impl PluginLogic for Insigh {
 
     fn reset(state: &mut Self::DspState, _params: &Self::Params, config: &AudioConfig) {
         state.sample_rate = config.sample_rate;
+        state.match_eq.prepare(config.sample_rate);
         state.offline_analyzer.reprepare(
             config.sample_rate,
             state.channels,
@@ -713,6 +776,12 @@ impl PluginLogic for Insigh {
                     reference: ReferenceProfile::from_u8(ui.reference_profile),
                 }));
             }
+            state.hub.link_role.store(ui.link_role, Ordering::Release);
+            state.hub.slave_mode.store(ui.slave_mode, Ordering::Release);
+            state
+                .hub
+                .match_strength_pct
+                .store(ui.match_strength_pct, Ordering::Release);
         }
         Ok(())
     }
@@ -762,6 +831,23 @@ impl PluginLogic for Insigh {
             if !buffer.is_in_place(c) {
                 let (inp, out) = buffer.io(c);
                 out[..num_frames].copy_from_slice(&inp[..num_frames]);
+            }
+        }
+
+        // 1b. Slave EQ Match mode: apply smooth zero-latency 6-band EQ tracking Main's tonal delta.
+        let role = LinkRole::from_u8(state.hub.link_role.load(Ordering::Acquire));
+        let smode = SlaveMode::from_u8(state.hub.slave_mode.load(Ordering::Acquire));
+        if role == LinkRole::Slave && smode == SlaveMode::EqMatch {
+            let (target_db, pulse) = global_link_bus().read_main_eq();
+            let strength = if pulse > 0 {
+                (state.hub.match_strength_pct.load(Ordering::Acquire) as f32 / 100.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            state.match_eq.update_targets(target_db, strength, num_frames);
+            for c in 0..copy_ch {
+                let (_, out) = buffer.io(c);
+                state.match_eq.process_channel(c, &mut out[..num_frames]);
             }
         }
 

@@ -2,10 +2,10 @@
 //! 6-band tone ribbon, full/low-end stereo correlation, sections, event markers, findings/story
 //! list) plus right-rail tonal-balance bars and 20-rule lint scorecard.
 
-use insigh_dsp::{AnalysisSnapshot, MACRO_BANDS, MACRO_LABELS, Slot, WavePeak};
+use insigh_dsp::{AnalysisSnapshot, MACRO_LABELS, Slot, WavePeak};
 use insigh_gfx::{Color, Draw, MouseButton, Palette, Rect, Vec2};
 use insigh_lint::{
-    CheckStatus, EnergyTier, LintProfile, LintReport, Severity, StoryStore, fmt_time,
+    CheckStatus, EnergyTier, LintProfile, LintReport, RuleCategory, Severity, StoryStore, fmt_time,
 };
 
 /// Timeline zoom window preset.
@@ -70,6 +70,8 @@ pub struct StoryViewState {
     pub show_story: bool,
     /// Scroll index in the bottom list.
     pub list_scroll: usize,
+    /// Expand/collapse state per rule category `[Loud, Dyn, Tone, Stereo, Integ]`.
+    pub cat_expanded: [bool; 5],
     /// Currently hovered finding/story time range `(t0, t1)` highlighted across all lanes.
     pub highlight_span: Option<(f32, f32)>,
     /// Drag-panning state when paused.
@@ -95,6 +97,7 @@ impl StoryViewState {
             pan_offset_s: 0.0,
             show_story: false,
             list_scroll: 0,
+            cat_expanded: [true, false, false, false, false],
             highlight_span: None,
             panning: false,
             pts_a: Vec::with_capacity(512),
@@ -186,17 +189,31 @@ impl StoryViewState {
 
         let deliv_lbl = format!("DLV:{}", self.profile.delivery.label());
         let deliv_w = (deliv_lbl.len() as f32 * 6.0 + 10.0).max(64.0);
-        if d.button(Rect::new(bx, by, deliv_w, bh), &deliv_lbl) {
-            self.profile.delivery = self.profile.delivery.next();
-            actions.profile_changed = Some(self.profile);
+        match d.cycle_button(Rect::new(bx, by, deliv_w, bh), &deliv_lbl) {
+            1 => {
+                self.profile.delivery = self.profile.delivery.next();
+                actions.profile_changed = Some(self.profile);
+            }
+            -1 => {
+                self.profile.delivery = self.profile.delivery.prev();
+                actions.profile_changed = Some(self.profile);
+            }
+            _ => {}
         }
         bx += deliv_w + 4.0;
 
         let ref_lbl = format!("REF:{}", self.profile.reference.label());
         let ref_w = (ref_lbl.len() as f32 * 6.0 + 10.0).max(92.0);
-        if d.button(Rect::new(bx, by, ref_w, bh), &ref_lbl) {
-            self.profile.reference = self.profile.reference.next();
-            actions.profile_changed = Some(self.profile);
+        match d.cycle_button(Rect::new(bx, by, ref_w, bh), &ref_lbl) {
+            1 => {
+                self.profile.reference = self.profile.reference.next();
+                actions.profile_changed = Some(self.profile);
+            }
+            -1 => {
+                self.profile.reference = self.profile.reference.prev();
+                actions.profile_changed = Some(self.profile);
+            }
+            _ => {}
         }
 
         // Right-aligned LIVE timer + EXPORT JSON + RESET buttons
@@ -625,30 +642,92 @@ impl StoryViewState {
 
         self.highlight_span = None;
         if !self.show_story {
-            let total = self.report.findings.len();
+            // Collapsible category-grouped findings list (keeps overview compact & scannable)
+            enum ListRow<'a> {
+                Cat(RuleCategory, usize, usize, usize), // (cat, fails, warns, infos)
+                Item(&'a insigh_lint::Finding),
+            }
+            let mut rows: Vec<ListRow<'_>> = Vec::with_capacity(25);
+            for cat in RuleCategory::ALL {
+                let mut cf = 0;
+                let mut cw = 0;
+                let mut ci = 0;
+                for f in &self.report.findings {
+                    if f.rule.category() == cat {
+                        match f.severity {
+                            Severity::Fail => cf += 1,
+                            Severity::Warn => cw += 1,
+                            Severity::Info => ci += 1,
+                        }
+                    }
+                }
+                rows.push(ListRow::Cat(cat, cf, cw, ci));
+                if self.cat_expanded[cat.index()] {
+                    for f in &self.report.findings {
+                        if f.rule.category() == cat {
+                            rows.push(ListRow::Item(f));
+                        }
+                    }
+                }
+            }
+            let total = rows.len();
             if self.list_scroll >= total {
                 self.list_scroll = total.saturating_sub(1);
             }
-            for (vi, f) in self.report.findings.iter().skip(self.list_scroll).take(max_rows).enumerate() {
+            for (vi, row) in rows.iter().skip(self.list_scroll).take(max_rows).enumerate() {
                 let ry = list_body.y + vi as f32 * row_h;
                 let row_r = Rect::new(list_body.x + 4.0, ry, list_body.w - 8.0, row_h);
-                if row_r.contains(mouse) {
-                    d.draw_rectangle_rec(row_r, Color::rgba(255, 255, 255, 16));
-                    self.highlight_span = Some((f.t0, f.t1));
+                match *row {
+                    ListRow::Cat(cat, cf, cw, ci) => {
+                        let hovered = row_r.contains(mouse);
+                        d.draw_rectangle_rec(
+                            row_r,
+                            if hovered {
+                                Color::rgb(26, 30, 40)
+                            } else {
+                                Color::rgb(17, 19, 26)
+                            },
+                        );
+                        if hovered && d.input.left_pressed {
+                            let idx = cat.index();
+                            self.cat_expanded[idx] = !self.cat_expanded[idx];
+                        }
+                        let dot_c = if cf > 0 {
+                            Color::RED
+                        } else if cw > 0 {
+                            Color::AMBER
+                        } else if ci > 0 {
+                            Color::CYAN
+                        } else {
+                            Color::GREEN
+                        };
+                        d.draw_rectangle_rec(Rect::new(row_r.x + 2.0, ry + 3.0, 6.0, 6.0), dot_c);
+                        let arrow = if self.cat_expanded[cat.index()] { "V" } else { ">" };
+                        let status = if cf == 0 && cw == 0 && ci == 0 {
+                            "OK".to_owned()
+                        } else {
+                            format!("{cf}F {cw}W {ci}I")
+                        };
+                        let hdr = format!("[{arrow}] {}  ({status})", cat.label());
+                        d.draw_text(&hdr, row_r.x + 12.0, ry + 3.0, 8.0, Color::TEXT);
+                    }
+                    ListRow::Item(f) => {
+                        if row_r.contains(mouse) {
+                            d.draw_rectangle_rec(row_r, Color::rgba(255, 255, 255, 16));
+                            self.highlight_span = Some((f.t0, f.t1));
+                        }
+                        let dot_c = match f.severity {
+                            Severity::Fail => Color::RED,
+                            Severity::Warn => Color::AMBER,
+                            Severity::Info => Color::CYAN,
+                        };
+                        d.draw_rectangle_rec(Rect::new(row_r.x + 12.0, ry + 3.0, 5.0, 5.0), dot_c);
+                        let line = format!("{} {} {}", fmt_time(f.t0), f.rule.code(), f.msg);
+                        let max_chars = ((row_r.w - 26.0) / 6.0).max(10.0) as usize;
+                        let clipped = if line.len() > max_chars { &line[..max_chars] } else { &line };
+                        d.draw_text(clipped, row_r.x + 21.0, ry + 3.0, 8.0, Color::TEXT);
+                    }
                 }
-                let dot_c = match f.severity {
-                    Severity::Fail => Color::RED,
-                    Severity::Warn => Color::AMBER,
-                    Severity::Info => Color::CYAN,
-                };
-                d.draw_rectangle_rec(Rect::new(row_r.x + 2.0, ry + 3.0, 6.0, 6.0), dot_c);
-                let line = format!("{} {} {}", fmt_time(f.t0), f.rule.code(), f.msg);
-                let max_chars = ((row_r.w - 16.0) / 6.0).max(10.0) as usize;
-                let clipped = if line.len() > max_chars { &line[..max_chars] } else { &line };
-                d.draw_text(clipped, row_r.x + 12.0, ry + 3.0, 8.0, Color::TEXT);
-            }
-            if total == 0 {
-                d.draw_text("ALL 20 CHECKS PASS", list_body.x + 12.0, list_body.y + 4.0, 8.0, Color::GREEN);
             }
         } else {
             let total = self.report.story.len();
@@ -753,70 +832,31 @@ impl StoryViewState {
         d.draw_line_ex(Vec2::new(rx, y), Vec2::new(w, y), 1.0, hairline);
         y += 8.0;
 
-        // 2. Smooth Tonal Contour silhouette (6-band actual curve over subtle reference shadow)
+        // 2. Actionable EQ Move Guide (exact dB deltas for Pro-Q or Slave EQ Match; full overlay lives in SPEC)
         d.draw_text(
-            &format!("CONTOUR  TILT {:.1}", sum.tilt_db_per_oct),
+            &format!("EQ GUIDE  TILT {:.1}", sum.tilt_db_per_oct),
             rx + pad,
             y,
             8.0,
             Color::MUTED,
         );
         y += 12.0;
-        let tb_h = 84.0;
-        let tb = Rect::new(rx + pad, y, rw, tb_h);
-        d.draw_rectangle_rec(tb, Color::rgb(13, 15, 20));
-        let mid_y = tb.y + tb.h * 0.5;
-        d.draw_line_ex(
-            Vec2::new(tb.x, mid_y),
-            Vec2::new(tb.x + tb.w, mid_y),
-            1.0,
-            Color::rgb(28, 32, 42),
-        );
-
-        let ref_rel = self.profile.reference.macro_target_rel_db();
-        let mut ref_pts = [Vec2::default(); MACRO_BANDS];
-        let mut act_pts = [Vec2::default(); MACRO_BANDS];
-        let mut finite_sum = 0.0f32;
-        let mut finite_cnt = 0usize;
-        for b in 0..MACRO_BANDS {
-            if sum.ltas_macro_db[b].is_finite() {
-                finite_sum += sum.ltas_macro_db[b];
-                finite_cnt += 1;
+        let col_w = rw * 0.5;
+        for row in 0..3 {
+            for col in 0..2 {
+                let b = row * 2 + col;
+                let corr = (-sum.bands_dev_db[b]).clamp(-6.0, 6.0);
+                let col_c = if corr.abs() > 3.0 {
+                    Color::AMBER
+                } else {
+                    Color::CYAN
+                };
+                let txt = format!("{:<4} {:+4.1}", MACRO_LABELS[b], corr);
+                d.draw_text(&txt, rx + pad + col as f32 * col_w, y, 8.0, col_c);
             }
+            y += 11.0;
         }
-        let mean_db = if finite_cnt > 0 {
-            finite_sum / finite_cnt as f32
-        } else {
-            -24.0
-        };
-        let step_x = tb.w / (MACRO_BANDS as f32);
-        for b in 0..MACRO_BANDS {
-            let cx = tb.x + step_x * (b as f32 + 0.5);
-            let ry = mid_y - (ref_rel[b].clamp(-12.0, 12.0) / 14.0) * (tb.h * 0.44);
-            ref_pts[b] = Vec2::new(cx, ry);
-            let rel_act = if sum.ltas_macro_db[b].is_finite() {
-                (sum.ltas_macro_db[b] - mean_db).clamp(-12.0, 12.0)
-            } else {
-                0.0
-            };
-            let ay = mid_y - (rel_act / 14.0) * (tb.h * 0.44);
-            act_pts[b] = Vec2::new(cx, ay);
-            let lbl = MACRO_LABELS[b];
-            let lx = cx - lbl.len() as f32 * 3.0;
-            d.draw_text(lbl, lx.clamp(tb.x, tb.x + tb.w - 18.0), tb.y + tb.h + 3.0, 8.0, Color::MUTED);
-        }
-        // Subtle reference shadow curve + glowing actual tonal silhouette
-        d.draw_line_strip(&ref_pts, 1.0, Color::rgba(145, 158, 182, 110));
-        if finite_cnt > 0 {
-            d.draw_filled_curve(
-                &act_pts,
-                tb.y + tb.h - 1.0,
-                Color::rgba(56, 200, 235, 62),
-                Color::rgba(13, 15, 20, 6),
-            );
-            d.draw_line_strip(&act_pts, 1.6, Color::CYAN);
-        }
-        y = tb.y + tb.h + 16.0;
+        y += 4.0;
         d.draw_line_ex(Vec2::new(rx, y), Vec2::new(w, y), 1.0, hairline);
         y += 8.0;
 

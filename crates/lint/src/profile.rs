@@ -160,6 +160,23 @@ impl DeliveryProfile {
         }
     }
 
+    /// Cycle to the previous delivery profile.
+    #[inline]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Spotify => Self::Vinyl,
+            Self::Apple => Self::Spotify,
+            Self::YouTube => Self::Apple,
+            Self::Tidal => Self::YouTube,
+            Self::Deezer => Self::Tidal,
+            Self::Amazon => Self::Deezer,
+            Self::Aes77 => Self::Amazon,
+            Self::EbuR128 => Self::Aes77,
+            Self::AtscA85 => Self::EbuR128,
+            Self::Vinyl => Self::AtscA85,
+        }
+    }
+
     /// Convert from persisted byte index.
     #[inline]
     pub const fn from_u8(v: u8) -> Self {
@@ -288,6 +305,17 @@ impl ReferenceProfile {
             Self::BassHeavy => Self::BandRock,
             Self::BandRock => Self::AcousticOrchestral,
             Self::AcousticOrchestral => Self::Commercial45,
+        }
+    }
+
+    /// Cycle to the previous reference profile.
+    #[inline]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Commercial45 => Self::AcousticOrchestral,
+            Self::BassHeavy => Self::Commercial45,
+            Self::BandRock => Self::BassHeavy,
+            Self::AcousticOrchestral => Self::BandRock,
         }
     }
 
