@@ -13,7 +13,7 @@ use crate::api::{
     Camera3D, Color, Draw, DrawCmd, Gpu, HeightfieldDesc, Rect, RingTexId, Vec2,
 };
 use crate::colormap::Palette;
-use crate::font::glyph_5x7;
+use crate::font::{ATLAS_HEIGHT, ATLAS_WIDTH, Mip, SOLID_UV, atlas_r8, glyph_uv};
 use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 use std::mem::size_of;
 use std::ptr;
@@ -45,7 +45,9 @@ const GL_FLOAT: GLenum = 0x1406;
 const GL_RED: GLenum = 0x1903;
 const GL_RGBA: GLenum = 0x1908;
 const GL_RGBA8: GLenum = 0x8058;
+const GL_R8: GLenum = 0x8229;
 const GL_R16: GLenum = 0x822A;
+const GL_NEAREST: GLint = 0x2600;
 const GL_LINEAR: GLint = 0x2601;
 const GL_REPEAT: GLint = 0x2901;
 const GL_CLAMP_TO_EDGE: GLint = 0x812F;
@@ -195,6 +197,8 @@ impl GlFns {
 struct Vert2D {
     x: f32,
     y: f32,
+    u: f32,
+    v: f32,
     r: f32,
     g: f32,
     b: f32,
@@ -210,21 +214,27 @@ struct GlRingTex {
 
 const BATCH_VS: &str = r#"#version 330 core
 layout(location = 0) in vec2 a_pos;
-layout(location = 1) in vec4 a_col;
+layout(location = 1) in vec2 a_uv;
+layout(location = 2) in vec4 a_col;
 uniform vec2 u_res;
+out vec2 v_uv;
 out vec4 v_col;
 void main() {
     vec2 ndc = vec2((a_pos.x / u_res.x) * 2.0 - 1.0, 1.0 - (a_pos.y / u_res.y) * 2.0);
     gl_Position = vec4(ndc, 0.0, 1.0);
+    v_uv = a_uv;
     v_col = a_col;
 }
 "#;
 
 const BATCH_FS: &str = r#"#version 330 core
+uniform sampler2D u_font;
+in vec2 v_uv;
 in vec4 v_col;
 out vec4 o_col;
 void main() {
-    o_col = v_col;
+    float cov = texture(u_font, v_uv).r;
+    o_col = vec4(v_col.rgb, v_col.a * cov);
 }
 "#;
 
@@ -467,12 +477,17 @@ pub struct GlBackend {
     gl: GlFns,
     width: u32,
     height: u32,
+    logical_w: f32,
+    logical_h: f32,
+    ui_scale: f32,
     batch_prog: GLuint,
     batch_u_res: GLint,
+    batch_u_font: GLint,
     batch_vao: GLuint,
     batch_vbo: GLuint,
     batch_cap: usize,
     verts: Vec<Vert2D>,
+    font_tex: GLuint,
 
     spec2d_prog: GLuint,
     spec2d_u_rect: GLint,
@@ -603,16 +618,48 @@ impl GlBackend {
             (gl.EnableVertexAttribArray)(1);
             (gl.VertexAttribPointer)(
                 1,
-                4,
+                2,
                 GL_FLOAT,
                 GL_FALSE,
                 size_of::<Vert2D>() as GLsizei,
                 (2 * size_of::<f32>()) as *const c_void,
             );
+            (gl.EnableVertexAttribArray)(2);
+            (gl.VertexAttribPointer)(
+                2,
+                4,
+                GL_FLOAT,
+                GL_FALSE,
+                size_of::<Vert2D>() as GLsizei,
+                (4 * size_of::<f32>()) as *const c_void,
+            );
 
             (gl.GenVertexArrays)(1, &mut empty_vao);
             (gl.BindVertexArray)(0);
             (gl.PixelStorei)(GL_UNPACK_ALIGNMENT, 2);
+        }
+
+        // Upload R8 font atlas texture (80x42, GL_NEAREST)
+        let mut font_tex = 0u32;
+        let font_pixels = atlas_r8();
+        unsafe {
+            (gl.GenTextures)(1, &mut font_tex);
+            (gl.BindTexture)(GL_TEXTURE_2D, font_tex);
+            (gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            (gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            (gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (gl.TexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            (gl.TexImage2D)(
+                GL_TEXTURE_2D,
+                0,
+                GL_R8 as GLint,
+                ATLAS_WIDTH as GLsizei,
+                ATLAS_HEIGHT as GLsizei,
+                0,
+                GL_RED,
+                GL_UNSIGNED_BYTE,
+                font_pixels.as_ptr() as *const c_void,
+            );
         }
 
         // Upload 5 palette LUT textures (256x1 RGBA8)
@@ -689,6 +736,7 @@ impl GlBackend {
         }
 
         let batch_u_res = unsafe { uniform_loc(&gl, batch_prog, "u_res") };
+        let batch_u_font = unsafe { uniform_loc(&gl, batch_prog, "u_font") };
         let spec2d_u_rect = unsafe { uniform_loc(&gl, spec2d_prog, "u_rect") };
         let spec2d_u_res = unsafe { uniform_loc(&gl, spec2d_prog, "u_res") };
         let spec2d_u_hist = unsafe { uniform_loc(&gl, spec2d_prog, "u_hist") };
@@ -710,12 +758,17 @@ impl GlBackend {
             gl,
             width,
             height,
+            logical_w: width as f32,
+            logical_h: height as f32,
+            ui_scale: 1.0,
             batch_prog,
             batch_u_res,
+            batch_u_font,
             batch_vao,
             batch_vbo,
             batch_cap: initial_cap,
             verts: Vec::with_capacity(initial_cap),
+            font_tex,
             spec2d_prog,
             spec2d_u_rect,
             spec2d_u_res,
@@ -787,10 +840,11 @@ impl GlBackend {
     #[inline]
     fn push_quad(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, c: Color) {
         let (r, g, b, a) = Self::col4(c);
-        let v00 = Vert2D { x: x0, y: y0, r, g, b, a };
-        let v10 = Vert2D { x: x1, y: y0, r, g, b, a };
-        let v11 = Vert2D { x: x1, y: y1, r, g, b, a };
-        let v01 = Vert2D { x: x0, y: y1, r, g, b, a };
+        let [u, v] = SOLID_UV;
+        let v00 = Vert2D { x: x0, y: y0, u, v, r, g, b, a };
+        let v10 = Vert2D { x: x1, y: y0, u, v, r, g, b, a };
+        let v11 = Vert2D { x: x1, y: y1, u, v, r, g, b, a };
+        let v01 = Vert2D { x: x0, y: y1, u, v, r, g, b, a };
         self.verts.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
     }
 
@@ -806,29 +860,35 @@ impl GlBackend {
         let nx = -dy / len * half;
         let ny = dx / len * half;
         let (r, g, bl, al) = Self::col4(c);
-        let p0 = Vert2D { x: a.x + nx, y: a.y + ny, r, g, b: bl, a: al };
-        let p1 = Vert2D { x: b.x + nx, y: b.y + ny, r, g, b: bl, a: al };
-        let p2 = Vert2D { x: b.x - nx, y: b.y - ny, r, g, b: bl, a: al };
-        let p3 = Vert2D { x: a.x - nx, y: a.y - ny, r, g, b: bl, a: al };
+        let [u, v] = SOLID_UV;
+        let p0 = Vert2D { x: a.x + nx, y: a.y + ny, u, v, r, g, b: bl, a: al };
+        let p1 = Vert2D { x: b.x + nx, y: b.y + ny, u, v, r, g, b: bl, a: al };
+        let p2 = Vert2D { x: b.x - nx, y: b.y - ny, u, v, r, g, b: bl, a: al };
+        let p3 = Vert2D { x: a.x - nx, y: a.y - ny, u, v, r, g, b: bl, a: al };
         self.verts.extend_from_slice(&[p0, p1, p2, p0, p2, p3]);
     }
 
     fn push_text(&mut self, text: &str, x: f32, y: f32, size: f32, color: Color) {
-        let scale = (size / 8.0).round().max(1.0);
-        let mut cx = x.round();
-        let cy = y.round();
+        let scale = self.ui_scale.max(0.5);
+        let phys_h = size * scale;
+        let mip = Mip::choose(phys_h);
+        let m = mip.meta();
+        let mul = (phys_h / m.height as f32).floor().max(1.0);
+        let gw = (m.width as f32 * mul) / scale;
+        let gh = (m.height as f32 * mul) / scale;
+        let mut cx = (x * scale).round() / scale;
+        let cy = (y * scale).round() / scale;
+        let (r, g, b, a) = Self::col4(color);
         for ch in text.chars() {
-            let rows = glyph_5x7(ch);
-            for (ry, &mask) in rows.iter().enumerate() {
-                for rx in 0..5 {
-                    if (mask & (1 << (4 - rx))) != 0 {
-                        let px = cx + (rx as f32) * scale;
-                        let py = cy + (ry as f32) * scale;
-                        self.push_quad(px, py, px + scale, py + scale, color);
-                    }
-                }
+            if ch != ' ' {
+                let [u0, v0, u1, v1] = glyph_uv(mip, ch);
+                let v00 = Vert2D { x: cx, y: cy, u: u0, v: v0, r, g, b, a };
+                let v10 = Vert2D { x: cx + gw, y: cy, u: u1, v: v0, r, g, b, a };
+                let v11 = Vert2D { x: cx + gw, y: cy + gh, u: u1, v: v1, r, g, b, a };
+                let v01 = Vert2D { x: cx, y: cy + gh, u: u0, v: v1, r, g, b, a };
+                self.verts.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
             }
-            cx += 6.0 * scale;
+            cx += gw;
         }
     }
 
@@ -843,7 +903,10 @@ impl GlBackend {
             (self.gl.BlendFunc)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             (self.gl.Viewport)(0, 0, self.width as GLsizei, self.height as GLsizei);
             (self.gl.UseProgram)(self.batch_prog);
-            (self.gl.Uniform2f)(self.batch_u_res, self.width as f32, self.height as f32);
+            (self.gl.Uniform2f)(self.batch_u_res, self.logical_w, self.logical_h);
+            (self.gl.Uniform1i)(self.batch_u_font, 0);
+            (self.gl.ActiveTexture)(GL_TEXTURE0);
+            (self.gl.BindTexture)(GL_TEXTURE_2D, self.font_tex);
             (self.gl.BindVertexArray)(self.batch_vao);
             (self.gl.BindBuffer)(GL_ARRAY_BUFFER, self.batch_vbo);
 
@@ -889,7 +952,7 @@ impl GlBackend {
             (self.gl.Viewport)(0, 0, self.width as GLsizei, self.height as GLsizei);
             (self.gl.UseProgram)(self.spec2d_prog);
             (self.gl.Uniform4f)(self.spec2d_u_rect, r.x, r.y, r.w, r.h);
-            (self.gl.Uniform2f)(self.spec2d_u_res, self.width as f32, self.height as f32);
+            (self.gl.Uniform2f)(self.spec2d_u_res, self.logical_w, self.logical_h);
             (self.gl.Uniform1i)(self.spec2d_u_hist, 0);
             (self.gl.Uniform1i)(self.spec2d_u_lut, 1);
             (self.gl.Uniform1f)(self.spec2d_u_head, rt.head as f32);
@@ -969,10 +1032,12 @@ impl GlBackend {
         let vert_count = (total_quads * 6) as GLsizei;
         let lut = self.lut_textures[palette_index(cam.palette)];
 
-        let vx = r.x.round() as GLint;
-        let vy = (self.height as f32 - (r.y + r.h)).round() as GLint;
-        let vw = r.w.round().max(1.0) as GLsizei;
-        let vh = r.h.round().max(1.0) as GLsizei;
+        let sx = self.width as f32 / self.logical_w.max(1.0);
+        let sy = self.height as f32 / self.logical_h.max(1.0);
+        let vx = (r.x * sx).round() as GLint;
+        let vy = (self.height as f32 - (r.y + r.h) * sy).round() as GLint;
+        let vw = (r.w * sx).round().max(1.0) as GLsizei;
+        let vh = (r.h * sy).round().max(1.0) as GLsizei;
 
         unsafe {
             (self.gl.Viewport)(vx, vy, vw, vh);
@@ -1028,6 +1093,9 @@ impl GlBackend {
 
     /// Execute all queued uploads and draw commands on the GPU.
     pub fn render(&mut self, draw: &Draw) {
+        self.logical_w = draw.width.max(1.0);
+        self.logical_h = draw.height.max(1.0);
+        self.ui_scale = draw.ui_scale.max(0.5);
         for (id, row) in &draw.row_uploads {
             self.push_row(*id, row);
         }
@@ -1097,10 +1165,11 @@ impl GlBackend {
                     let (tr, tg, tb, ta) = Self::col4(*top_color);
                     let (br, bg, bb, ba) = Self::col4(*bottom_color);
                     for w in points.windows(2) {
-                        let a = Vert2D { x: w[0].x, y: w[0].y, r: tr, g: tg, b: tb, a: ta };
-                        let b = Vert2D { x: w[1].x, y: w[1].y, r: tr, g: tg, b: tb, a: ta };
-                        let c = Vert2D { x: w[1].x, y: *baseline_y, r: br, g: bg, b: bb, a: ba };
-                        let d = Vert2D { x: w[0].x, y: *baseline_y, r: br, g: bg, b: bb, a: ba };
+                        let [u, v] = SOLID_UV;
+                        let a = Vert2D { x: w[0].x, y: w[0].y, u, v, r: tr, g: tg, b: tb, a: ta };
+                        let b = Vert2D { x: w[1].x, y: w[1].y, u, v, r: tr, g: tg, b: tb, a: ta };
+                        let c = Vert2D { x: w[1].x, y: *baseline_y, u, v, r: br, g: bg, b: bb, a: ba };
+                        let d = Vert2D { x: w[0].x, y: *baseline_y, u, v, r: br, g: bg, b: bb, a: ba };
                         self.verts.extend_from_slice(&[a, b, c, a, c, d]);
                     }
                 }
@@ -1121,10 +1190,11 @@ impl GlBackend {
                         let c1 = palette.sample((v1 * 1.08).clamp(0.08, 1.0));
                         let (r0, g0, b0, _) = Self::col4(c0);
                         let (r1, g1, b1, _) = Self::col4(c1);
-                        let a = Vert2D { x: p0.x, y: p0.y, r: r0, g: g0, b: b0, a: 0.78 };
-                        let b = Vert2D { x: p1.x, y: p1.y, r: r1, g: g1, b: b1, a: 0.78 };
-                        let c = Vert2D { x: p1.x, y: *baseline_y, r: br, g: bg, b: bb, a: 0.14 };
-                        let d = Vert2D { x: p0.x, y: *baseline_y, r: br, g: bg, b: bb, a: 0.14 };
+                        let [u, v] = SOLID_UV;
+                        let a = Vert2D { x: p0.x, y: p0.y, u, v, r: r0, g: g0, b: b0, a: 0.78 };
+                        let b = Vert2D { x: p1.x, y: p1.y, u, v, r: r1, g: g1, b: b1, a: 0.78 };
+                        let c = Vert2D { x: p1.x, y: *baseline_y, u, v, r: br, g: bg, b: bb, a: 0.14 };
+                        let d = Vert2D { x: p0.x, y: *baseline_y, u, v, r: br, g: bg, b: bb, a: 0.14 };
                         self.verts.extend_from_slice(&[a, b, c, a, c, d]);
                         let line_col = palette.sample((v0.max(v1) * 1.12).clamp(0.15, 1.0));
                         self.push_line(p0, p1, 1.6, line_col);
@@ -1178,6 +1248,7 @@ impl Drop for GlBackend {
                 (self.gl.DeleteTextures)(1, &rt.tex);
             }
             (self.gl.DeleteTextures)(5, self.lut_textures.as_ptr());
+            (self.gl.DeleteTextures)(1, &self.font_tex);
             (self.gl.DeleteBuffers)(1, &self.batch_vbo);
             (self.gl.DeleteVertexArrays)(1, &self.batch_vao);
             (self.gl.DeleteVertexArrays)(1, &self.empty_vao);

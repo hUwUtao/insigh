@@ -7,10 +7,13 @@
 //!   and Ambisonics (IEM / ACN-SN3D: FOA 4ch, SOA 9ch, TOA 16ch).
 //! - UI: `insigh-gfx` raylib-style immediate-mode interface.
 
+pub mod help;
+pub mod keymap;
 pub mod link;
 pub mod shared;
 pub mod story_ui;
 pub mod ui;
+pub mod user_config;
 #[cfg(target_os = "windows")]
 pub mod win32_editor;
 #[cfg(target_os = "linux")]
@@ -132,6 +135,8 @@ pub struct UiState {
     pub slave_mode: u8,
     /// Slave EQ match strength percentage (0, 25, 50, 75, 100).
     pub match_strength_pct: u8,
+    /// User UI scale percentage (`0`=Auto by window size & HiDPI, or `100`/`125`/`150`/`200`).
+    pub ui_scale_pct: u8,
 }
 
 impl Default for UiState {
@@ -158,6 +163,7 @@ impl Default for UiState {
             link_role: 0,
             slave_mode: 0,
             match_strength_pct: 50,
+            ui_scale_pct: 0,
         }
     }
 }
@@ -192,6 +198,7 @@ impl UiState {
         out.push(self.link_role);
         out.push(self.slave_mode);
         out.push(self.match_strength_pct);
+        out.push(self.ui_scale_pct);
         out
     }
 
@@ -213,6 +220,12 @@ impl UiState {
             (bytes[35], bytes[36], bytes[37])
         } else {
             (0, 0, 50)
+        };
+        let ui_scale_pct = if bytes.len() >= 39 {
+            let v = bytes[38];
+            if v == 0 { 0 } else { v.clamp(75, 250) }
+        } else {
+            0
         };
         Some(Self {
             tab: bytes[5],
@@ -236,6 +249,7 @@ impl UiState {
             link_role,
             slave_mode,
             match_strength_pct,
+            ui_scale_pct,
         })
     }
 }

@@ -6,8 +6,11 @@
 //! - Scalable 3D mesh quality (Low / Med / High / Ultra) with full orbit/pan/zoom navigation
 //! - Collapsed configuration popover (`[CFG]`) keeping the surface clutter-free
 
+use crate::help::{HelpTopic, HelpTracker};
+use crate::keymap::{Action, HudToast, draw_cheat_sheet, draw_keycap, resolve_key};
 use crate::link::{LinkRole, SlaveMode};
 use crate::story_ui::StoryViewState;
+use crate::user_config::{self, UserPrefs};
 use insigh_dsp::{
     AnalysisMode, AnalysisSnapshot, ChannelLayout, DecayRate, FftSize, FreqScale, LoudnessTarget,
     SpectrumFrame, SpectrogramRow, TransformMode, VecPoint, WindowKind,
@@ -202,6 +205,18 @@ pub struct AnalyzerView {
     panning_3d: bool,
     /// Whether the collapsible configuration menu is open (defaults to `false`).
     pub config_open: bool,
+    /// Session-only toggle for zero-delay Help Mode (`?` button in top bar).
+    pub help_mode: bool,
+    /// Session-only toggle for visible keycap badges on stage (`KEY` button in top bar).
+    pub keycaps_open: bool,
+    /// Session-only toggle for the built-in keyboard shortcut cheat sheet (`K`).
+    pub cheat_sheet_open: bool,
+    /// Transient HUD toast confirming a keyboard shortcut action.
+    pub hud_toast: Option<HudToast>,
+    /// Last persisted global user `VIEW` preferences (to detect changes without per-frame disk I/O).
+    last_saved_prefs: UserPrefs,
+    /// Last synced process-global `UserPrefs` revision counter.
+    last_prefs_epoch: u64,
     /// Active tab inside the configuration popover (`LINT` / `SPEC` / `VIEW`).
     pub cfg_tab: CfgTab,
     /// Overlay tonal-balance reference curve & ±3 dB band directly inside `SPEC` / `BOTH`.
@@ -216,6 +231,8 @@ pub struct AnalyzerView {
     pub slave_spectrum: Vec<f32>,
     /// Whether display updates are paused.
     pub paused: bool,
+    /// User-selected UI scale percentage (`0` = Auto by window size & HiDPI, or `100`/`125`/`150`/`200`).
+    pub ui_scale_pct: u8,
     /// Total dropped samples reported by the audio ring.
     pub dropped_samples: u64,
     /// STORY tab cached timeline, lint report, and view controls.
@@ -259,7 +276,7 @@ impl AnalyzerView {
     pub fn new() -> Self {
         let mut camera = Camera3D::default();
         camera.mesh_res = Some(MeshQuality::High.resolution());
-        Self {
+        let mut view = Self {
             snapshot: AnalysisSnapshot::default(),
             spectrum: SpectrumFrame::default(),
             vectorscope: Vec::with_capacity(2048),
@@ -285,6 +302,12 @@ impl AnalyzerView {
             orbiting_3d: false,
             panning_3d: false,
             config_open: false,
+            help_mode: false,
+            keycaps_open: false,
+            cheat_sheet_open: false,
+            hud_toast: None,
+            last_saved_prefs: UserPrefs::default(),
+            last_prefs_epoch: 0,
             cfg_tab: CfgTab::Lint,
             show_tone_overlay: true,
             link_role: LinkRole::Solo,
@@ -292,6 +315,7 @@ impl AnalyzerView {
             match_strength_pct: 50,
             slave_spectrum: Vec::new(),
             paused: false,
+            ui_scale_pct: 0,
             dropped_samples: 0,
             story_view: StoryViewState::new(),
             pending_lint_profile: None,
@@ -310,6 +334,92 @@ impl AnalyzerView {
             spline_amps: Vec::with_capacity(1024),
             hold_pts: Vec::with_capacity(512),
             vec_pts: Vec::with_capacity(2048),
+        };
+        let prefs = user_config::current_prefs();
+        view.apply_user_prefs(prefs);
+        view.last_prefs_epoch = user_config::prefs_epoch();
+        view
+    }
+
+    /// Extract global `VIEW`-tab user preferences from this view.
+    pub fn export_user_prefs(&self) -> UserPrefs {
+        UserPrefs {
+            ui_scale_pct: self.ui_scale_pct,
+            palette: match self.palette {
+                Palette::Inferno => 0,
+                Palette::Cyan => 1,
+                Palette::Viridis => 2,
+                Palette::Plasma => 3,
+                Palette::Mono => 4,
+            },
+            chart_smooth: match self.chart_smooth {
+                ChartSmooth::Fast => 0,
+                ChartSmooth::Smooth => 1,
+                ChartSmooth::Silky => 2,
+            },
+            mesh_quality: match self.mesh_quality {
+                MeshQuality::Low => 0,
+                MeshQuality::Med => 1,
+                MeshQuality::High => 2,
+                MeshQuality::Ultra => 3,
+            },
+            show_wireframe: self.camera.show_wireframe,
+            show_grid: self.camera.show_grid,
+            height_scale: self.camera.height_scale,
+        }
+    }
+
+    /// Apply global `VIEW`-tab user preferences onto this view.
+    pub fn apply_user_prefs(&mut self, prefs: UserPrefs) {
+        self.ui_scale_pct = if prefs.ui_scale_pct == 0 {
+            0
+        } else {
+            prefs.ui_scale_pct.clamp(75, 250)
+        };
+        self.palette = match prefs.palette {
+            1 => Palette::Cyan,
+            2 => Palette::Viridis,
+            3 => Palette::Plasma,
+            4 => Palette::Mono,
+            _ => Palette::Inferno,
+        };
+        self.camera.palette = self.palette;
+        self.chart_smooth = match prefs.chart_smooth {
+            0 => ChartSmooth::Fast,
+            1 => ChartSmooth::Smooth,
+            _ => ChartSmooth::Silky,
+        };
+        self.set_mesh_quality(match prefs.mesh_quality {
+            0 => MeshQuality::Low,
+            1 => MeshQuality::Med,
+            3 => MeshQuality::Ultra,
+            _ => MeshQuality::High,
+        });
+        self.camera.show_wireframe = prefs.show_wireframe;
+        self.camera.show_grid = prefs.show_grid;
+        if prefs.height_scale.is_finite() {
+            self.camera.height_scale = prefs.height_scale.clamp(0.20, 1.20);
+        }
+        self.last_saved_prefs = self.export_user_prefs();
+    }
+
+    /// Persist `VIEW`-tab user preferences and broadcast to all in-process instances when changed.
+    pub fn save_user_prefs_if_dirty(&mut self) {
+        let cur = self.export_user_prefs();
+        if cur != self.last_saved_prefs {
+            self.last_saved_prefs = cur;
+            user_config::publish_prefs(cur);
+            self.last_prefs_epoch = user_config::prefs_epoch();
+        }
+    }
+
+    /// Pull live `VIEW`-tab user preferences updated by another instance in this process.
+    pub fn sync_global_prefs(&mut self) {
+        let epoch = user_config::prefs_epoch();
+        if epoch != self.last_prefs_epoch {
+            self.last_prefs_epoch = epoch;
+            let prefs = user_config::current_prefs();
+            self.apply_user_prefs(prefs);
         }
     }
 
@@ -396,6 +506,357 @@ impl AnalyzerView {
     pub fn set_mesh_quality(&mut self, q: MeshQuality) {
         self.mesh_quality = q;
         self.camera.mesh_res = Some(q.resolution());
+    }
+
+    /// Reference logical window dimensions used by automatic dynamic UI scaling.
+    pub const REF_LOGICAL_W: f32 = 920.0;
+    /// Reference logical window height used by automatic dynamic UI scaling.
+    pub const REF_LOGICAL_H: f32 = 520.0;
+
+    /// Compute the effective UI scale factor from physical window dimensions and host HiDPI scale.
+    ///
+    /// - When `ui_scale_pct == 0` (`AUTO`), scales dynamically with both host HiDPI and window size
+    ///   (`max(host_scale, min(phys_w / 920, phys_h / 520))`, clamped to `1.0..=4.0`) without
+    ///   double-counting host DPI.
+    /// - Otherwise applies `host_scale * (ui_scale_pct / 100.0)`.
+    #[inline]
+    pub fn effective_ui_scale(&self, phys_w: u32, phys_h: u32, host_scale: f32) -> f32 {
+        let host = host_scale.clamp(0.5, 4.0);
+        if self.ui_scale_pct == 0 {
+            let win_scale = (phys_w as f32 / Self::REF_LOGICAL_W)
+                .min(phys_h as f32 / Self::REF_LOGICAL_H);
+            host.max(win_scale).clamp(1.0, 4.0)
+        } else {
+            (host * (self.ui_scale_pct.clamp(75, 250) as f32 / 100.0)).clamp(0.5, 4.0)
+        }
+    }
+
+    /// Cycle `ui_scale_pct` forward (`+1`) or backward (`-1`) through `AUTO` and fixed presets.
+    fn cycle_ui_scale(&mut self, dir: i8) {
+        const PRESETS: [u8; 5] = [0, 100, 125, 150, 200];
+        let idx = PRESETS
+            .iter()
+            .position(|&p| p == self.ui_scale_pct)
+            .unwrap_or(0);
+        let next = if dir >= 0 {
+            (idx + 1) % PRESETS.len()
+        } else {
+            (idx + PRESETS.len() - 1) % PRESETS.len()
+        };
+        self.ui_scale_pct = PRESETS[next];
+    }
+
+    fn show_toast(&mut self, text: impl Into<String>, hint: &'static str) {
+        self.hud_toast = Some(HudToast::new(text, hint));
+    }
+
+    /// Execute a resolved keyboard [`Action`], mirroring button clicks and emitting a HUD toast.
+    pub fn handle_key_action(&mut self, action: Action) {
+        match action {
+            Action::TabStory => self.tab = ViewTab::Story,
+            Action::TabSpec => self.tab = ViewTab::Spectrum,
+            Action::Tab2D => self.tab = ViewTab::Spectrogram2D,
+            Action::TabBoth => self.tab = ViewTab::Both,
+            Action::Tab3D => self.tab = ViewTab::Spectrogram3D,
+            Action::CycleTab { rev } => {
+                self.tab = match (self.tab, rev) {
+                    (ViewTab::Story, false) => ViewTab::Spectrum,
+                    (ViewTab::Spectrum, false) => ViewTab::Spectrogram2D,
+                    (ViewTab::Spectrogram2D, false) => ViewTab::Both,
+                    (ViewTab::Both, false) => ViewTab::Spectrogram3D,
+                    (ViewTab::Spectrogram3D, false) => ViewTab::Story,
+                    (ViewTab::Story, true) => ViewTab::Spectrogram3D,
+                    (ViewTab::Spectrum, true) => ViewTab::Story,
+                    (ViewTab::Spectrogram2D, true) => ViewTab::Spectrum,
+                    (ViewTab::Both, true) => ViewTab::Spectrogram2D,
+                    (ViewTab::Spectrogram3D, true) => ViewTab::Both,
+                };
+            }
+            Action::CycleCfgTab { rev } => {
+                self.cfg_tab = match (self.cfg_tab, rev) {
+                    (CfgTab::Lint, false) => CfgTab::Spec,
+                    (CfgTab::Spec, false) => CfgTab::View,
+                    (CfgTab::View, false) => CfgTab::Lint,
+                    (CfgTab::Lint, true) => CfgTab::View,
+                    (CfgTab::Spec, true) => CfgTab::Lint,
+                    (CfgTab::View, true) => CfgTab::Spec,
+                };
+            }
+            Action::CycleLinkRole { rev } => {
+                self.link_role = if rev { self.link_role.prev() } else { self.link_role.next() };
+                self.show_toast(format!("LINK: {}", self.link_role.label()), "L / S+L");
+            }
+            Action::ToggleHelp => {
+                self.help_mode = !self.help_mode;
+                self.show_toast(
+                    if self.help_mode { "HELP MODE: ON" } else { "HELP MODE: OFF" },
+                    "F1 / ?",
+                );
+            }
+            Action::ToggleCfg => self.config_open = !self.config_open,
+            Action::ToggleCheatSheet => self.cheat_sheet_open = !self.cheat_sheet_open,
+            Action::DismissOverlay => {
+                if self.cheat_sheet_open {
+                    self.cheat_sheet_open = false;
+                } else if self.config_open {
+                    self.config_open = false;
+                } else if self.help_mode {
+                    self.help_mode = false;
+                } else if self.keycaps_open {
+                    self.keycaps_open = false;
+                }
+            }
+
+            // STORY toolbar & drawer
+            Action::StoryWin15s => {
+                self.story_view.window = crate::story_ui::TimeWindow::Sec15;
+                self.story_view.custom_window_s = None;
+                self.story_view.pan_offset_s = 0.0;
+                self.show_toast("WINDOW: 15S", "6");
+            }
+            Action::StoryWin30s => {
+                self.story_view.window = crate::story_ui::TimeWindow::Sec30;
+                self.story_view.custom_window_s = None;
+                self.story_view.pan_offset_s = 0.0;
+                self.show_toast("WINDOW: 30S", "7");
+            }
+            Action::StoryWin2m => {
+                self.story_view.window = crate::story_ui::TimeWindow::Min2;
+                self.story_view.custom_window_s = None;
+                self.story_view.pan_offset_s = 0.0;
+                self.show_toast("WINDOW: 2M", "8");
+            }
+            Action::StoryWinAll => {
+                self.story_view.window = crate::story_ui::TimeWindow::All;
+                self.story_view.custom_window_s = None;
+                self.story_view.pan_offset_s = 0.0;
+                self.show_toast("WINDOW: ALL", "9");
+            }
+            Action::ToggleStoryDrawer => {
+                self.story_view.toggle_drawer_tab();
+                self.show_toast(
+                    if self.story_view.show_story { "DRAWER: STORY" } else { "DRAWER: FINDINGS" },
+                    "N",
+                );
+            }
+            Action::ToggleStoryCategory(idx) => {
+                self.story_view.toggle_category(idx);
+            }
+            Action::StepFinding { rev } => {
+                if let Some(msg) = self.story_view.step_finding(rev) {
+                    self.show_toast(msg, "J / S+J");
+                } else {
+                    self.show_toast("NO FAIL/WARN FINDINGS", "J / S+J");
+                }
+            }
+            Action::StoryPan { delta_s } => self.story_view.pan_by(delta_s),
+            Action::StoryZoom { factor } => self.story_view.zoom_by(factor),
+            Action::StoryJumpStart => self.story_view.jump_start(),
+            Action::StoryJumpLive => self.story_view.jump_live(),
+            Action::StoryScrollList { delta } => self.story_view.scroll_list(delta),
+
+            // 3D Navigation
+            Action::CamIso => {
+                self.camera.preset_iso();
+                self.show_toast("CAM: ISO", "6");
+            }
+            Action::CamTop => {
+                self.camera.preset_top();
+                self.show_toast("CAM: TOP", "7");
+            }
+            Action::CamFront => {
+                self.camera.preset_front();
+                self.show_toast("CAM: FRNT", "8");
+            }
+            Action::CamSide => {
+                self.camera.preset_side();
+                self.show_toast("CAM: SIDE", "9");
+            }
+            Action::Orbit3D { dyaw, dpitch } => {
+                self.camera.yaw += dyaw;
+                self.camera.pitch = (self.camera.pitch + dpitch).clamp(-1.52, 1.56);
+            }
+            Action::Pan3D { dx, dy } => {
+                self.camera.pan_x = (self.camera.pan_x + dx).clamp(-6.0, 6.0);
+                self.camera.pan_y = (self.camera.pan_y + dy).clamp(-6.0, 6.0);
+            }
+            Action::Zoom3D { factor } => {
+                self.camera.distance = (self.camera.distance * factor).clamp(0.25, 12.0);
+            }
+
+            // Direct CFG & stage controls
+            Action::CycleDelivery { rev } => {
+                self.story_view.profile.delivery = if rev {
+                    self.story_view.profile.delivery.prev()
+                } else {
+                    self.story_view.profile.delivery.next()
+                };
+                self.pending_lint_profile = Some(self.story_view.profile);
+                self.show_toast(
+                    format!("DLV: {}", self.story_view.profile.delivery.label()),
+                    "D / S+D",
+                );
+            }
+            Action::CycleReference { rev } => {
+                self.story_view.profile.reference = if rev {
+                    self.story_view.profile.reference.prev()
+                } else {
+                    self.story_view.profile.reference.next()
+                };
+                self.pending_lint_profile = Some(self.story_view.profile);
+                self.show_toast(
+                    format!("REF: {}", self.story_view.profile.reference.label()),
+                    "T / S+T",
+                );
+            }
+            Action::ExportJson => {
+                self.pending_export = true;
+                self.show_toast("EXPORTING JSON REPORT...", "E");
+            }
+            Action::ResetTake => {
+                self.clear_history();
+                self.pending_reset = true;
+                self.show_toast("TAKE RESET", "R");
+            }
+            Action::ResetViewAndTake => {
+                self.clear_history();
+                self.pending_reset = true;
+                self.camera.preset_iso();
+                self.show_toast("RESET VIEW & TAKE", "S+R");
+            }
+            Action::ToggleSlaveMode => {
+                self.slave_mode = self.slave_mode.toggle();
+                self.show_toast(format!("SLAVE: {}", self.slave_mode.label()), "U");
+            }
+            Action::CycleMatchStrength { rev } => {
+                self.match_strength_pct = if rev {
+                    if self.match_strength_pct == 0 {
+                        100
+                    } else {
+                        self.match_strength_pct.saturating_sub(25)
+                    }
+                } else {
+                    (self.match_strength_pct + 25) % 125
+                };
+                self.show_toast(format!("MATCH: {}%", self.match_strength_pct), "I / S+I");
+            }
+            Action::CycleMeterTarget { rev } => {
+                self.target = if rev { self.target.prev() } else { self.target.next() };
+                self.show_toast(format!("METER TGT: {}", self.target.label()), "Y / S+Y");
+            }
+            Action::CycleTransformMode { rev } => {
+                self.transform_mode = if rev {
+                    self.transform_mode.prev()
+                } else {
+                    self.transform_mode.next()
+                };
+                self.pending_transform_mode = Some(self.transform_mode);
+                self.show_toast(format!("MODE: {}", self.transform_mode.label()), "M / S+M");
+            }
+            Action::CycleAnalysisMode { rev } => {
+                self.analysis_mode = if rev {
+                    self.analysis_mode.prev()
+                } else {
+                    self.analysis_mode.next()
+                };
+                self.pending_analysis_mode = Some(self.analysis_mode);
+                self.show_toast(format!("MIX: {}", self.analysis_mode.label()), "X / S+X");
+            }
+            Action::CycleFftSize { rev } => {
+                self.fft_size = if rev { self.fft_size.prev() } else { self.fft_size.next() };
+                self.pending_fft_config = Some((self.fft_size, self.window_kind));
+                self.show_toast(format!("FFT: {}", self.fft_size.label()), "F / S+F");
+            }
+            Action::CycleWindowKind { rev } => {
+                self.window_kind = if rev {
+                    self.window_kind.prev()
+                } else {
+                    self.window_kind.next()
+                };
+                self.pending_fft_config = Some((self.fft_size, self.window_kind));
+                self.show_toast(format!("WIN: {}", self.window_kind.label()), "W / S+W");
+            }
+            Action::ToggleFreqScale => {
+                self.freq_scale = self.freq_scale.toggle();
+                self.pending_freq_scale = Some(self.freq_scale);
+                self.show_toast(format!("SCALE: {}", self.freq_scale.label()), "S");
+            }
+            Action::CycleDecayRate { rev } => {
+                self.decay_rate = if rev {
+                    self.decay_rate.prev()
+                } else {
+                    self.decay_rate.next()
+                };
+                self.pending_decay_rate = Some(self.decay_rate);
+                self.show_toast(format!("DECAY: {}", self.decay_rate.label()), "A / S+A");
+            }
+            Action::ToggleToneOverlay => {
+                self.show_tone_overlay = !self.show_tone_overlay;
+                self.show_toast(
+                    if self.show_tone_overlay { "TONE OVERLAY: ON" } else { "TONE OVERLAY: OFF" },
+                    "O",
+                );
+            }
+            Action::CycleUiScale { rev } => {
+                self.cycle_ui_scale(if rev { -1 } else { 1 });
+                let lbl = if self.ui_scale_pct == 0 {
+                    "UI SCALE: AUTO".to_owned()
+                } else {
+                    format!("UI SCALE: {}%", self.ui_scale_pct)
+                };
+                self.show_toast(lbl, "Z / S+Z");
+            }
+            Action::CyclePalette { rev } => {
+                self.palette = if rev { self.palette.prev() } else { self.palette.next() };
+                self.camera.palette = self.palette;
+                self.show_toast(format!("COLOR: {}", self.palette.label()), "G / S+G");
+            }
+            Action::CycleChartSmooth { rev } => {
+                self.chart_smooth = if rev {
+                    self.chart_smooth.prev()
+                } else {
+                    self.chart_smooth.next()
+                };
+                self.show_toast(format!("SMOOTH: {}", self.chart_smooth.label()), "H / S+H");
+            }
+            Action::CycleMeshQuality { rev } => {
+                let q = if rev {
+                    self.mesh_quality.prev()
+                } else {
+                    self.mesh_quality.next()
+                };
+                self.set_mesh_quality(q);
+                self.show_toast(format!("3D MESH: {}", q.label()), "Q / S+Q");
+            }
+            Action::ToggleWireframe => {
+                self.camera.show_wireframe = !self.camera.show_wireframe;
+                self.show_toast(
+                    if self.camera.show_wireframe { "WIRE: ON" } else { "WIRE: OFF" },
+                    "V",
+                );
+            }
+            Action::ToggleGrid => {
+                self.camera.show_grid = !self.camera.show_grid;
+                self.show_toast(
+                    if self.camera.show_grid { "GRID: ON" } else { "GRID: OFF" },
+                    "B",
+                );
+            }
+            Action::Adjust3DGain { delta } => {
+                self.camera.height_scale = (self.camera.height_scale + delta).clamp(0.20, 1.20);
+                self.show_toast(
+                    format!("3D GAIN: {:.2}x", self.camera.height_scale),
+                    "[ / ]",
+                );
+            }
+            Action::TogglePause => {
+                self.paused = !self.paused;
+                self.show_toast(
+                    if self.paused { "PAUSED" } else { "RESUMED" },
+                    "P",
+                );
+            }
+        }
     }
 
     /// Snapshot current GUI & analysis preferences into a serializable [`crate::UiState`].
@@ -489,6 +950,7 @@ impl AnalyzerView {
             link_role: self.link_role.to_u8(),
             slave_mode: self.slave_mode.to_u8(),
             match_strength_pct: self.match_strength_pct,
+            ui_scale_pct: self.ui_scale_pct,
         }
     }
 
@@ -585,6 +1047,11 @@ impl AnalyzerView {
         if st.height_scale.is_finite() {
             self.camera.height_scale = st.height_scale.clamp(0.20, 1.20);
         }
+        self.ui_scale_pct = if st.ui_scale_pct == 0 {
+            0
+        } else {
+            st.ui_scale_pct.clamp(75, 250)
+        };
     }
 }
 
@@ -771,6 +1238,30 @@ impl App for AnalyzerView {
     }
 
     fn frame(&mut self, d: &mut Draw) {
+        // Pull live VIEW-tab preferences updated by any other Insigh instance (single atomic load).
+        self.sync_global_prefs();
+
+        // Process edge-triggered keyboard shortcuts (Space is never bound; forwarded to DAW).
+        if !d.input.keys_pressed.is_empty() {
+            let pressed: Vec<_> = d.input.keys_pressed.drain(..).collect();
+            for (key, mods) in pressed {
+                if let Some(action) = resolve_key(
+                    key,
+                    mods,
+                    self.tab,
+                    self.config_open,
+                    self.cheat_sheet_open,
+                ) {
+                    self.handle_key_action(action);
+                }
+            }
+        }
+        if let Some(toast) = &mut self.hud_toast {
+            if !toast.tick() {
+                self.hud_toast = None;
+            }
+        }
+
         if let Some(tex) = self.spec_tex {
             for row in self.pending_rows.drain(..) {
                 d.push_ring_row(tex, &row.data);
@@ -779,21 +1270,23 @@ impl App for AnalyzerView {
 
         let w = d.width;
         let h = d.height;
-        let hairline = Color::rgb(32, 36, 46);
-        let bar_bg = Color::rgb(16, 18, 23);
+        let theme = self.palette.theme();
+        d.theme = theme;
+        let hairline = theme.hairline;
+        let bar_bg = theme.bar_bg;
 
-        d.clear_background(Color::rgb(10, 11, 15));
+        d.clear_background(theme.bg);
 
-        // --- Slim unified top bar (26 px, no nested cards) ---
-        let top_h = 26.0;
+        // --- Slim unified top bar (30 px, generous button vpadding) ---
+        let top_h = 30.0;
         d.draw_rectangle_rec(Rect::new(0.0, 0.0, w, top_h), bar_bg);
         d.draw_line_ex(Vec2::new(0.0, top_h), Vec2::new(w, top_h), 1.0, hairline);
 
-        d.draw_text("INSIGH", 10.0, 9.0, 8.0, Color::CYAN);
+        d.draw_text("INSIGH", 10.0, 11.0, 8.0, theme.accent);
 
         // Inline view tabs directly in the top bar: STORY (primary) | SPEC | 2D | BOTH | 3D
         let tab_y = 4.0;
-        let tab_h = 18.0;
+        let tab_h = 22.0;
         let t_story = Rect::new(62.0, tab_y, 56.0, tab_h);
         let t_spec = Rect::new(122.0, tab_y, 50.0, tab_h);
         let t_2d = Rect::new(176.0, tab_y, 36.0, tab_h);
@@ -815,8 +1308,33 @@ impl App for AnalyzerView {
             self.tab = ViewTab::Spectrogram3D;
         }
 
-        // Link role quick badge + status info + collapsed config toggle on the right
+        let show_keycaps = self.keycaps_open || d.input.is_alt_down();
+
+        // Link role quick badge + status info + KEY toggle + Help (?) toggle + collapsed config toggle on the right
         let cfg_btn = Rect::new(w - 54.0, tab_y, 46.0, tab_h);
+        let help_btn = Rect::new(cfg_btn.x - 24.0, tab_y, 20.0, tab_h);
+        if d.tab(help_btn, "?", self.help_mode) {
+            self.help_mode = !self.help_mode;
+        }
+        let key_btn = Rect::new(help_btn.x - 24.0, tab_y, 20.0, tab_h);
+        let key_hovered = key_btn.contains(d.mouse());
+        if d.tab(key_btn, "#", show_keycaps) {
+            self.keycaps_open = !self.keycaps_open;
+        } else if key_hovered && d.input.right_pressed {
+            self.cheat_sheet_open = !self.cheat_sheet_open;
+        }
+        let mut help = HelpTracker::new(self.help_mode, d.mouse());
+
+        // Top-bar wiki registrations (clicking ? immediately displays HelpToggle on this same frame!)
+        help.topic(Rect::new(4.0, 2.0, 54.0, 22.0), HelpTopic::BrandLogo, Color::CYAN);
+        help.topic(t_story, HelpTopic::TabStory, Color::CYAN);
+        help.topic(t_spec, HelpTopic::TabSpec, Color::CYAN);
+        help.topic(t_2d, HelpTopic::Tab2D, Color::CYAN);
+        help.topic(t_both, HelpTopic::TabBoth, Color::CYAN);
+        help.topic(t_3d, HelpTopic::Tab3D, Color::CYAN);
+        help.topic(key_btn, HelpTopic::KeyToggle, Color::AMBER);
+        help.topic(help_btn, HelpTopic::HelpToggle, Color::AMBER);
+
         let link_lbl = match self.link_role {
             LinkRole::Solo => "SOLO".to_owned(),
             LinkRole::Main => "MAIN".to_owned(),
@@ -825,8 +1343,9 @@ impl App for AnalyzerView {
                 SlaveMode::Tap => "SLV TAP".to_owned(),
             },
         };
-        let link_w = (link_lbl.len() as f32 * 6.0 + 10.0).max(46.0);
-        let link_btn = Rect::new(cfg_btn.x - link_w - 6.0, tab_y, link_w, tab_h);
+        // Fixed width sized for the longest possible label ("SLV EQ 100%") so the bar never jitters.
+        let link_w = 11.0 * 6.0 + 12.0;
+        let link_btn = Rect::new(key_btn.x - link_w - 6.0, tab_y, link_w, tab_h);
         match d.cycle_button(link_btn, &link_lbl) {
             1 => self.link_role = self.link_role.next(),
             -1 => self.link_role = self.link_role.prev(),
@@ -840,6 +1359,13 @@ impl App for AnalyzerView {
             };
             d.draw_rectangle_lines(link_btn, 1.0, rim);
         }
+        help.topic_live(
+            link_btn,
+            HelpTopic::LinkBadge,
+            Some(link_lbl.clone()),
+            None,
+            if self.link_role == LinkRole::Slave { Color::AMBER } else { Color::CYAN },
+        );
 
         let status = format!(
             "{} {}CH {}K",
@@ -850,9 +1376,39 @@ impl App for AnalyzerView {
         let status_x = link_btn.x - (status.len() as f32 * 6.0) - 10.0;
         if status_x > t_3d.x + t_3d.w + 8.0 {
             d.draw_text(&status, status_x, 9.0, 8.0, Color::MUTED);
+            help.topic_live(
+                Rect::new(status_x - 3.0, tab_y, status.len() as f32 * 6.0 + 6.0, tab_h),
+                HelpTopic::StreamStatus,
+                Some(status.clone()),
+                None,
+                Color::CYAN,
+            );
         }
         if d.tab(cfg_btn, if self.config_open { "CFG-" } else { "CFG+" }, self.config_open) {
             self.config_open = !self.config_open;
+        }
+        help.topic(cfg_btn, HelpTopic::CfgToggle, self.palette.accent());
+
+        // Subtle 1px focus accent line across top edge when Insigh owns keyboard focus.
+        if d.input.window_focused {
+            d.draw_line_ex(
+                Vec2::new(0.0, 0.5),
+                Vec2::new(w, 0.5),
+                1.0,
+                self.palette.accent().with_alpha(190),
+            );
+        }
+
+        if show_keycaps {
+            draw_keycap(d, t_story, "1", Color::CYAN);
+            draw_keycap(d, t_spec, "2", Color::CYAN);
+            draw_keycap(d, t_2d, "3", Color::CYAN);
+            draw_keycap(d, t_both, "4", Color::CYAN);
+            draw_keycap(d, t_3d, "5", Color::CYAN);
+            draw_keycap(d, link_btn, "L", Color::AMBER);
+            draw_keycap(d, key_btn, "K", Color::AMBER);
+            draw_keycap(d, help_btn, "?", Color::AMBER);
+            draw_keycap(d, cfg_btn, "C", self.palette.accent());
         }
 
         // --- Edge-to-edge split: dominant plot area | slim right rail ---
@@ -1026,9 +1582,18 @@ impl App for AnalyzerView {
                     let rw = readout.len() as f32 * 6.0 + 10.0;
                     let rx_box = (mx + 10.0).min(plot.x + plot.w - rw - 4.0);
                     let ry_box = (my - 20.0).max(plot.y + 4.0);
-                    d.draw_rectangle_rec(Rect::new(rx_box, ry_box, rw, 16.0), Color::rgba(14, 16, 22, 225));
+                    let readout_box = Rect::new(rx_box, ry_box, rw, 16.0);
+                    d.draw_rectangle_rec(readout_box, Color::rgba(14, 16, 22, 225));
                     d.draw_text(&readout, rx_box + 5.0, ry_box + 4.0, 8.0, self.palette.accent());
+                    help.avoid(readout_box);
                 }
+                help.topic_live(
+                    plot,
+                    HelpTopic::SpecPlot,
+                    Some(format!("{} {}", self.transform_mode.label(), self.analysis_mode.label())),
+                    None,
+                    self.palette.accent(),
+                );
             }
             ViewTab::Spectrogram2D => {
                 if let Some(tex) = self.spec_tex {
@@ -1057,9 +1622,18 @@ impl App for AnalyzerView {
                     };
                     let rw = readout.len() as f32 * 6.0 + 10.0;
                     let rx_box = (mx + 10.0).min(plot.x + plot.w - rw - 4.0);
-                    d.draw_rectangle_rec(Rect::new(rx_box, plot.y + 8.0, rw, 16.0), Color::rgba(14, 16, 22, 225));
+                    let readout_box = Rect::new(rx_box, plot.y + 8.0, rw, 16.0);
+                    d.draw_rectangle_rec(readout_box, Color::rgba(14, 16, 22, 225));
                     d.draw_text(&readout, rx_box + 5.0, plot.y + 12.0, 8.0, self.palette.accent());
+                    help.avoid(readout_box);
                 }
+                help.topic_live(
+                    plot,
+                    HelpTopic::Spectrogram2DPlot,
+                    Some(format!("{} {}", self.freq_scale.label(), self.palette.label())),
+                    None,
+                    self.palette.accent(),
+                );
             }
             ViewTab::Both => {
                 // showcqt-style combined view: Spectrum (top) | Piano/Freq strip | Spectral stream (bottom)
@@ -1215,16 +1789,18 @@ impl App for AnalyzerView {
                     };
                     let rw = readout.len() as f32 * 6.0 + 10.0;
                     let rx_box = (mx + 10.0).min(plot.x + plot.w - rw - 4.0);
-                    d.draw_rectangle_rec(
-                        Rect::new(rx_box, plot.y + 6.0, rw, 16.0),
-                        Color::rgba(14, 16, 22, 230),
-                    );
+                    let readout_box = Rect::new(rx_box, plot.y + 6.0, rw, 16.0);
+                    d.draw_rectangle_rec(readout_box, Color::rgba(14, 16, 22, 230));
                     d.draw_text(&readout, rx_box + 5.0, plot.y + 10.0, 8.0, self.palette.accent());
+                    help.avoid(readout_box);
                 }
+                help.topic(top_rect, HelpTopic::BothSpectrumPanel, self.palette.accent());
+                help.topic(strip_rect, HelpTopic::BothPianoStrip, Color::CYAN);
+                help.topic(bot_rect, HelpTopic::BothWaterfallPanel, self.palette.accent());
             }
             ViewTab::Spectrogram3D => {
                 // Capture drags starting inside the plot (excluding the top-left floating nav bar).
-                let nav_bar = Rect::new(plot.x + 4.0, plot.y + 4.0, 300.0, 24.0);
+                let nav_bar = Rect::new(plot.x + 4.0, plot.y + 4.0, 300.0, 28.0);
                 let in_plot = plot.contains(d.mouse());
                 if in_plot && !nav_bar.contains(d.mouse()) && d.input.left_pressed {
                     self.orbiting_3d = true;
@@ -1279,32 +1855,54 @@ impl App for AnalyzerView {
                     d.draw_heightfield_3d(hf, plot, &self.camera);
                 }
 
+                // Register 3D viewport panel first, then floating nav buttons override it on hover
+                help.topic_live(
+                    plot,
+                    HelpTopic::Spectrogram3DPlot,
+                    Some(format!("{}X{}", self.mesh_quality.resolution().0, self.mesh_quality.resolution().1)),
+                    None,
+                    self.palette.accent(),
+                );
+
                 // Minimal floating 3D nav bar in top-left corner of viewport
                 let nx = plot.x + 8.0;
                 let ny = plot.y + 8.0;
-                if d.button(Rect::new(nx, ny, 34.0, 17.0), "ISO") {
+                let b_iso = Rect::new(nx, ny, 34.0, 21.0);
+                if d.button(b_iso, "ISO") {
                     self.camera.preset_iso();
                 }
-                if d.button(Rect::new(nx + 37.0, ny, 34.0, 17.0), "TOP") {
+                help.topic(b_iso, HelpTopic::CamIso, Color::CYAN);
+                let b_top = Rect::new(nx + 37.0, ny, 34.0, 21.0);
+                if d.button(b_top, "TOP") {
                     self.camera.preset_top();
                 }
-                if d.button(Rect::new(nx + 74.0, ny, 36.0, 17.0), "FRNT") {
+                help.topic(b_top, HelpTopic::CamTop, Color::CYAN);
+                let b_frnt = Rect::new(nx + 74.0, ny, 36.0, 21.0);
+                if d.button(b_frnt, "FRNT") {
                     self.camera.preset_front();
                 }
-                if d.button(Rect::new(nx + 113.0, ny, 36.0, 17.0), "SIDE") {
+                help.topic(b_frnt, HelpTopic::CamFront, Color::CYAN);
+                let b_side = Rect::new(nx + 113.0, ny, 36.0, 21.0);
+                if d.button(b_side, "SIDE") {
                     self.camera.preset_side();
                 }
+                help.topic(b_side, HelpTopic::CamSide, Color::CYAN);
                 let q_lbl = self.mesh_quality.label();
-                match d.cycle_button(Rect::new(nx + 152.0, ny, 44.0, 17.0), q_lbl) {
+                let b_q = Rect::new(nx + 152.0, ny, 44.0, 21.0);
+                match d.cycle_button(b_q, q_lbl) {
                     1 => self.set_mesh_quality(self.mesh_quality.next()),
                     -1 => self.set_mesh_quality(self.mesh_quality.prev()),
                     _ => {}
                 }
-                if d.cycle_button(Rect::new(nx + 199.0, ny, 34.0, 17.0), self.freq_scale.label()) != 0 {
+                help.topic_live(b_q, HelpTopic::CamMeshQuality, Some(q_lbl.to_owned()), None, Color::AMBER);
+                let b_sc = Rect::new(nx + 199.0, ny, 34.0, 21.0);
+                if d.cycle_button(b_sc, self.freq_scale.label()) != 0 {
                     self.freq_scale = self.freq_scale.toggle();
                     self.pending_freq_scale = Some(self.freq_scale);
                 }
-                match d.cycle_button(Rect::new(nx + 236.0, ny, 56.0, 17.0), self.palette.label()) {
+                help.topic_live(b_sc, HelpTopic::CamFreqScale, Some(self.freq_scale.label().to_owned()), None, Color::CYAN);
+                let b_pal = Rect::new(nx + 236.0, ny, 56.0, 21.0);
+                match d.cycle_button(b_pal, self.palette.label()) {
                     1 => {
                         self.palette = self.palette.next();
                         self.camera.palette = self.palette;
@@ -1315,6 +1913,16 @@ impl App for AnalyzerView {
                     }
                     _ => {}
                 }
+                help.topic_live(b_pal, HelpTopic::CamPalette, Some(self.palette.label().to_owned()), None, self.palette.accent());
+                if show_keycaps {
+                    draw_keycap(d, b_iso, "6", Color::CYAN);
+                    draw_keycap(d, b_top, "7", Color::CYAN);
+                    draw_keycap(d, b_frnt, "8", Color::CYAN);
+                    draw_keycap(d, b_side, "9", Color::CYAN);
+                    draw_keycap(d, b_q, "Q", Color::AMBER);
+                    draw_keycap(d, b_sc, "S", Color::CYAN);
+                    draw_keycap(d, b_pal, "G", self.palette.accent());
+                }
                 let hint = format!(
                     "{}X{}  L:ORB R:PAN WHL:ZM",
                     self.mesh_quality.resolution().0,
@@ -1323,7 +1931,7 @@ impl App for AnalyzerView {
                 d.draw_text(&hint, plot.x + 8.0, plot.y + plot.h - 14.0, 8.0, Color::rgba(150, 160, 178, 170));
             }
             ViewTab::Story => {
-                let act = self.story_view.draw_main(d, plot, self.paused, self.palette);
+                let act = self.story_view.draw_main(d, plot, self.paused, self.palette, show_keycaps, &mut help);
                 if let Some(p) = act.profile_changed {
                     self.pending_lint_profile = Some(p);
                 }
@@ -1357,11 +1965,13 @@ impl App for AnalyzerView {
                 hairline,
                 &self.snapshot,
                 &self.vec_pts,
+                &mut help,
             );
         } else {
 
         // Section 1: Loudness numbers + sparkline
         let mut y = body_y + 8.0;
+        let loud_y0 = body_y;
         let i_str = format!("I {}", fmt_db(self.snapshot.loudness.integrated_lufs));
         d.draw_text(&i_str, rx + pad, y, 16.0, Color::CYAN);
         y += 22.0;
@@ -1384,6 +1994,25 @@ impl App for AnalyzerView {
         );
         d.draw_text(&lt_str, rx + pad, y, 8.0, tp_col);
         y += 14.0;
+        let loud_quip = if self.snapshot.levels.true_peak_max_db > -1.0 {
+            Some(format!(
+                "It's clipping bro! TP {:+.1} dBTP - AAC/MP3 is gonna crunch this.",
+                self.snapshot.levels.true_peak_max_db
+            ))
+        } else {
+            None
+        };
+        help.topic_live(
+            Rect::new(rx, loud_y0, (w - rx).max(40.0), y - loud_y0),
+            HelpTopic::RailLoudnessPanel,
+            if self.snapshot.loudness.integrated_lufs.is_finite() {
+                Some(format!("{:+.1} LUFS", self.snapshot.loudness.integrated_lufs))
+            } else {
+                None
+            },
+            loud_quip,
+            tp_col,
+        );
 
         // Compact smoothed loudness sparkline
         let spark = Rect::new(rx + pad, y, rw, 58.0);
@@ -1419,8 +2048,16 @@ impl App for AnalyzerView {
             );
             d.draw_line_strip(&self.spline_pts, 1.2, Color::CYAN);
         }
+        help.topic_live(
+            spark,
+            HelpTopic::RailSparklinePanel,
+            Some(self.target.label().to_owned()),
+            None,
+            Color::CYAN,
+        );
         y = spark.y + spark.h + 10.0;
         d.draw_line_ex(Vec2::new(rx, y), Vec2::new(w, y), 1.0, hairline);
+        let meter_y0 = y;
         y += 8.0;
 
         // Section 2: Slim multi-channel level meters (adapts to Stereo, 5.1, 7.1, 8.1, Ambisonics IEM)
@@ -1458,6 +2095,13 @@ impl App for AnalyzerView {
             }
         }
         y += meter_h + 6.0;
+        help.topic_live(
+            Rect::new(rx, meter_y0, (w - rx).max(40.0), y - meter_y0),
+            HelpTopic::RailLevelMetersPanel,
+            Some(format!("{} {}CH", self.snapshot.layout.label(), ch_count)),
+            None,
+            Color::GREEN,
+        );
         d.draw_line_ex(Vec2::new(rx, y), Vec2::new(w, y), 1.0, hairline);
         y += 8.0;
 
@@ -1474,6 +2118,7 @@ impl App for AnalyzerView {
             self.vec_pts.push(Vec2::new(p.x, p.y));
         }
         d.draw_vector_points(scope, &self.vec_pts, Color::rgba(58, 224, 152, 215));
+        help.topic(scope, HelpTopic::RailVectorscopePanel, Color::GREEN);
 
         let corr_y = scope.y + scope.h + 6.0;
         let corr_bar = Rect::new(rx + pad, corr_y, rw, 8.0);
@@ -1495,15 +2140,34 @@ impl App for AnalyzerView {
             format!("CORR{:+.2} W{:2.0}%", corr, self.snapshot.stereo.width * 100.0)
         };
         d.draw_text(&vs_tag, corr_bar.x, corr_bar.y + 11.0, 8.0, Color::MUTED);
+        help.topic_live(
+            Rect::new(corr_bar.x, corr_bar.y - 1.0, corr_bar.w, 20.0),
+            HelpTopic::RailCorrelationBar,
+            Some(format!("{corr:+.2}")),
+            if corr < 0.0 {
+                Some("Out-of-phase! Mono fold-down is about to Thanos-snap this.".to_owned())
+            } else {
+                None
+            },
+            corr_col,
+        );
         } // end non-Story right rail
 
         // --- Concise 3-Tab Configuration Popover (LINT | SPEC | VIEW; L-click next, R-click prev) ---
         if self.config_open {
             let pop_w = 224.0;
-            let pop_h = 224.0;
+            let pop_h = 236.0;
             let pop = Rect::new(w - pop_w - 8.0, top_h + 6.0, pop_w, pop_h);
-            d.draw_rectangle_rec(pop, Color::rgba(18, 20, 28, 248));
-            d.draw_rectangle_lines(pop, 1.0, self.palette.accent());
+            d.draw_rectangle_rec(pop, theme.panel_bg);
+            d.draw_rectangle_lines(pop, 1.0, theme.accent);
+            d.draw_line_ex(
+                Vec2::new(pop.x + 1.0, pop.y + 1.0),
+                Vec2::new(pop.x + pop.w - 1.0, pop.y + 1.0),
+                1.0,
+                theme.bevel_hi,
+            );
+            // Catch popover background so underlying charts don't bleed through in Help Mode
+            help.topic(pop, HelpTopic::CfgPopoverPanel, self.palette.accent());
 
             let lx = pop.x + 8.0;
             let bw = pop.w - 16.0;
@@ -1511,22 +2175,29 @@ impl App for AnalyzerView {
 
             // 3 category tabs
             let tw = (bw - 6.0) / 3.0;
-            if d.tab(Rect::new(lx, cy, tw, 18.0), "LINT", self.cfg_tab == CfgTab::Lint) {
+            let r_tl = Rect::new(lx, cy, tw, 22.0);
+            if d.tab(r_tl, "LINT", self.cfg_tab == CfgTab::Lint) {
                 self.cfg_tab = CfgTab::Lint;
             }
-            if d.tab(Rect::new(lx + tw + 3.0, cy, tw, 18.0), "SPEC", self.cfg_tab == CfgTab::Spec) {
+            help.topic(r_tl, HelpTopic::CfgTabLint, Color::CYAN);
+            let r_ts = Rect::new(lx + tw + 3.0, cy, tw, 22.0);
+            if d.tab(r_ts, "SPEC", self.cfg_tab == CfgTab::Spec) {
                 self.cfg_tab = CfgTab::Spec;
             }
-            if d.tab(Rect::new(lx + (tw + 3.0) * 2.0, cy, tw, 18.0), "VIEW", self.cfg_tab == CfgTab::View) {
+            help.topic(r_ts, HelpTopic::CfgTabSpec, Color::CYAN);
+            let r_tv = Rect::new(lx + (tw + 3.0) * 2.0, cy, tw, 22.0);
+            if d.tab(r_tv, "VIEW", self.cfg_tab == CfgTab::View) {
                 self.cfg_tab = CfgTab::View;
             }
-            cy += 24.0;
+            help.topic(r_tv, HelpTopic::CfgTabView, Color::CYAN);
+            cy += 28.0;
             let half = (bw - 4.0) * 0.5;
 
             match self.cfg_tab {
                 CfgTab::Lint => {
+                    let r_dlv = Rect::new(lx, cy, bw, 20.0);
                     match d.cycle_button(
-                        Rect::new(lx, cy, bw, 20.0),
+                        r_dlv,
                         &format!("DLV: {}", self.story_view.profile.delivery.label()),
                     ) {
                         1 => {
@@ -1539,10 +2210,12 @@ impl App for AnalyzerView {
                         }
                         _ => {}
                     }
+                    help.topic_live(r_dlv, HelpTopic::CfgDelivery, Some(self.story_view.profile.delivery.label().to_owned()), None, Color::AMBER);
                     cy += 24.0;
 
+                    let r_ref = Rect::new(lx, cy, bw, 20.0);
                     match d.cycle_button(
-                        Rect::new(lx, cy, bw, 20.0),
+                        r_ref,
                         &format!("REF: {}", self.story_view.profile.reference.label()),
                     ) {
                         1 => {
@@ -1555,27 +2228,29 @@ impl App for AnalyzerView {
                         }
                         _ => {}
                     }
+                    help.topic_live(r_ref, HelpTopic::CfgReference, Some(self.story_view.profile.reference.label().to_owned()), None, Color::GREEN);
                     cy += 24.0;
 
+                    let r_lnk = Rect::new(lx, cy, bw, 20.0);
                     match d.cycle_button(
-                        Rect::new(lx, cy, bw, 20.0),
+                        r_lnk,
                         &format!("LINK: {}", self.link_role.label()),
                     ) {
                         1 => self.link_role = self.link_role.next(),
                         -1 => self.link_role = self.link_role.prev(),
                         _ => {}
                     }
+                    help.topic_live(r_lnk, HelpTopic::CfgLinkRole, Some(self.link_role.label().to_owned()), None, Color::CYAN);
                     cy += 24.0;
 
-                    if d.cycle_button(
-                        Rect::new(lx, cy, half, 20.0),
-                        self.slave_mode.label(),
-                    ) != 0
-                    {
+                    let r_sm = Rect::new(lx, cy, half, 20.0);
+                    if d.cycle_button(r_sm, self.slave_mode.label()) != 0 {
                         self.slave_mode = self.slave_mode.toggle();
                     }
+                    help.topic(r_sm, HelpTopic::CfgSlaveMode, Color::AMBER);
+                    let r_ms = Rect::new(lx + half + 4.0, cy, half, 20.0);
                     match d.cycle_button(
-                        Rect::new(lx + half + 4.0, cy, half, 20.0),
+                        r_ms,
                         &format!("MATCH {}%", self.match_strength_pct),
                     ) {
                         1 => self.match_strength_pct = (self.match_strength_pct + 25) % 125,
@@ -1588,29 +2263,47 @@ impl App for AnalyzerView {
                         }
                         _ => {}
                     }
+                    help.topic_live(r_ms, HelpTopic::CfgMatchStrength, Some(format!("{}%", self.match_strength_pct)), None, Color::AMBER);
                     cy += 24.0;
 
+                    let r_tgt = Rect::new(lx, cy, bw, 20.0);
                     match d.cycle_button(
-                        Rect::new(lx, cy, bw, 20.0),
+                        r_tgt,
                         &format!("METER TGT: {}", self.target.label()),
                     ) {
                         1 => self.target = self.target.next(),
                         -1 => self.target = self.target.prev(),
                         _ => {}
                     }
+                    help.topic_live(r_tgt, HelpTopic::CfgMeterTarget, Some(self.target.label().to_owned()), None, Color::AMBER);
                     cy += 24.0;
 
-                    if d.button(Rect::new(lx, cy, half, 20.0), "EXPORT JSON") {
+                    let r_exp = Rect::new(lx, cy, half, 20.0);
+                    if d.button(r_exp, "EXPORT JSON") {
                         self.pending_export = true;
                     }
-                    if d.button(Rect::new(lx + half + 4.0, cy, half, 20.0), "RESET") {
+                    help.topic(r_exp, HelpTopic::CfgExportJson, Color::CYAN);
+                    let r_rst = Rect::new(lx + half + 4.0, cy, half, 20.0);
+                    if d.button(r_rst, "RESET") {
                         self.clear_history();
                         self.pending_reset = true;
                     }
+                    help.topic(r_rst, HelpTopic::CfgReset, Color::AMBER);
+                    if show_keycaps {
+                        draw_keycap(d, r_dlv, "D", Color::AMBER);
+                        draw_keycap(d, r_ref, "T", Color::GREEN);
+                        draw_keycap(d, r_lnk, "L", Color::CYAN);
+                        draw_keycap(d, r_sm, "U", Color::AMBER);
+                        draw_keycap(d, r_ms, "I", Color::AMBER);
+                        draw_keycap(d, r_tgt, "Y", Color::AMBER);
+                        draw_keycap(d, r_exp, "E", Color::CYAN);
+                        draw_keycap(d, r_rst, "R", Color::AMBER);
+                    }
                 }
                 CfgTab::Spec => {
+                    let r_mod = Rect::new(lx, cy, bw, 20.0);
                     match d.cycle_button(
-                        Rect::new(lx, cy, bw, 20.0),
+                        r_mod,
                         &format!("MODE: {}", self.transform_mode.label()),
                     ) {
                         1 => {
@@ -1623,10 +2316,12 @@ impl App for AnalyzerView {
                         }
                         _ => {}
                     }
+                    help.topic_live(r_mod, HelpTopic::CfgTransformMode, Some(self.transform_mode.label().to_owned()), None, Color::CYAN);
                     cy += 24.0;
 
+                    let r_mix = Rect::new(lx, cy, bw, 20.0);
                     match d.cycle_button(
-                        Rect::new(lx, cy, bw, 20.0),
+                        r_mix,
                         &format!("MIX: {}", self.analysis_mode.label()),
                     ) {
                         1 => {
@@ -1639,10 +2334,12 @@ impl App for AnalyzerView {
                         }
                         _ => {}
                     }
+                    help.topic_live(r_mix, HelpTopic::CfgAnalysisMode, Some(self.analysis_mode.label().to_owned()), None, Color::CYAN);
                     cy += 24.0;
 
+                    let r_fft = Rect::new(lx, cy, half, 20.0);
                     match d.cycle_button(
-                        Rect::new(lx, cy, half, 20.0),
+                        r_fft,
                         &format!("FFT:{}", self.fft_size.label()),
                     ) {
                         1 => {
@@ -1655,10 +2352,9 @@ impl App for AnalyzerView {
                         }
                         _ => {}
                     }
-                    match d.cycle_button(
-                        Rect::new(lx + half + 4.0, cy, half, 20.0),
-                        self.window_kind.label(),
-                    ) {
+                    help.topic_live(r_fft, HelpTopic::CfgFftSize, Some(self.fft_size.label().to_owned()), None, Color::CYAN);
+                    let r_win = Rect::new(lx + half + 4.0, cy, half, 20.0);
+                    match d.cycle_button(r_win, self.window_kind.label()) {
                         1 => {
                             self.window_kind = self.window_kind.next();
                             self.pending_fft_config = Some((self.fft_size, self.window_kind));
@@ -1669,18 +2365,22 @@ impl App for AnalyzerView {
                         }
                         _ => {}
                     }
+                    help.topic_live(r_win, HelpTopic::CfgWindowKind, Some(self.window_kind.label().to_owned()), None, Color::CYAN);
                     cy += 24.0;
 
+                    let r_sc = Rect::new(lx, cy, half, 20.0);
                     if d.cycle_button(
-                        Rect::new(lx, cy, half, 20.0),
+                        r_sc,
                         &format!("SCALE:{}", self.freq_scale.label()),
                     ) != 0
                     {
                         self.freq_scale = self.freq_scale.toggle();
                         self.pending_freq_scale = Some(self.freq_scale);
                     }
+                    help.topic_live(r_sc, HelpTopic::CfgFreqScale, Some(self.freq_scale.label().to_owned()), None, Color::CYAN);
+                    let r_dec = Rect::new(lx + half + 4.0, cy, half, 20.0);
                     match d.cycle_button(
-                        Rect::new(lx + half + 4.0, cy, half, 20.0),
+                        r_dec,
                         &format!("DEC:{}", self.decay_rate.label()),
                     ) {
                         1 => {
@@ -1693,10 +2393,12 @@ impl App for AnalyzerView {
                         }
                         _ => {}
                     }
+                    help.topic_live(r_dec, HelpTopic::CfgDecayRate, Some(self.decay_rate.label().to_owned()), None, Color::CYAN);
                     cy += 24.0;
 
+                    let r_ov = Rect::new(lx, cy, bw, 20.0);
                     if d.cycle_button(
-                        Rect::new(lx, cy, bw, 20.0),
+                        r_ov,
                         if self.show_tone_overlay {
                             "TONE OVERLAY: ON"
                         } else {
@@ -1706,10 +2408,34 @@ impl App for AnalyzerView {
                     {
                         self.show_tone_overlay = !self.show_tone_overlay;
                     }
+                    help.topic(r_ov, HelpTopic::CfgToneOverlay, Color::GREEN);
+                    if show_keycaps {
+                        draw_keycap(d, r_mod, "M", Color::CYAN);
+                        draw_keycap(d, r_mix, "X", Color::CYAN);
+                        draw_keycap(d, r_fft, "F", Color::CYAN);
+                        draw_keycap(d, r_win, "W", Color::CYAN);
+                        draw_keycap(d, r_sc, "S", Color::CYAN);
+                        draw_keycap(d, r_dec, "A", Color::CYAN);
+                        draw_keycap(d, r_ov, "O", Color::GREEN);
+                    }
                 }
                 CfgTab::View => {
+                    let r_ui = Rect::new(lx, cy, bw, 20.0);
+                    let scale_lbl = if self.ui_scale_pct == 0 {
+                        format!("UI SCALE: AUTO ({:.0}%)", d.ui_scale * 100.0)
+                    } else {
+                        format!("UI SCALE: {}%", self.ui_scale_pct)
+                    };
+                    match d.cycle_button(r_ui, &scale_lbl) {
+                        1 => self.cycle_ui_scale(1),
+                        -1 => self.cycle_ui_scale(-1),
+                        _ => {}
+                    }
+                    cy += 24.0;
+
+                    let r_pal = Rect::new(lx, cy, bw, 20.0);
                     match d.cycle_button(
-                        Rect::new(lx, cy, bw, 20.0),
+                        r_pal,
                         &format!("COLOR: {}", self.palette.label()),
                     ) {
                         1 => {
@@ -1722,65 +2448,112 @@ impl App for AnalyzerView {
                         }
                         _ => {}
                     }
+                    help.topic_live(r_pal, HelpTopic::CfgPalette, Some(self.palette.label().to_owned()), None, self.palette.accent());
                     cy += 24.0;
 
+                    let r_sm = Rect::new(lx, cy, bw, 20.0);
                     match d.cycle_button(
-                        Rect::new(lx, cy, bw, 20.0),
+                        r_sm,
                         &format!("SMOOTH: {}", self.chart_smooth.label()),
                     ) {
                         1 => self.chart_smooth = self.chart_smooth.next(),
                         -1 => self.chart_smooth = self.chart_smooth.prev(),
                         _ => {}
                     }
+                    help.topic_live(r_sm, HelpTopic::CfgChartSmooth, Some(self.chart_smooth.label().to_owned()), None, Color::CYAN);
                     cy += 24.0;
 
+                    let r_mq = Rect::new(lx, cy, bw, 20.0);
                     match d.cycle_button(
-                        Rect::new(lx, cy, bw, 20.0),
+                        r_mq,
                         &format!("3D MESH: {}", self.mesh_quality.label()),
                     ) {
                         1 => self.set_mesh_quality(self.mesh_quality.next()),
                         -1 => self.set_mesh_quality(self.mesh_quality.prev()),
                         _ => {}
                     }
+                    help.topic_live(r_mq, HelpTopic::CfgMeshQuality, Some(self.mesh_quality.label().to_owned()), None, Color::AMBER);
                     cy += 24.0;
 
+                    let r_w = Rect::new(lx, cy, half, 20.0);
                     if d.cycle_button(
-                        Rect::new(lx, cy, half, 20.0),
+                        r_w,
                         if self.camera.show_wireframe { "WIRE: ON" } else { "WIRE: OFF" },
                     ) != 0
                     {
                         self.camera.show_wireframe = !self.camera.show_wireframe;
                     }
+                    help.topic(r_w, HelpTopic::CfgWireframe, Color::CYAN);
+                    let r_g = Rect::new(lx + half + 4.0, cy, half, 20.0);
                     if d.cycle_button(
-                        Rect::new(lx + half + 4.0, cy, half, 20.0),
+                        r_g,
                         if self.camera.show_grid { "GRID: ON" } else { "GRID: OFF" },
                     ) != 0
                     {
                         self.camera.show_grid = !self.camera.show_grid;
                     }
+                    help.topic(r_g, HelpTopic::CfgGrid, Color::CYAN);
                     cy += 24.0;
 
-                    if d.button(Rect::new(lx, cy, half, 20.0), "3D GAIN -") {
+                    let r_gm = Rect::new(lx, cy, half, 20.0);
+                    if d.button(r_gm, "3D GAIN -") {
                         self.camera.height_scale = (self.camera.height_scale - 0.10).max(0.20);
                     }
-                    if d.button(Rect::new(lx + half + 4.0, cy, half, 20.0), "3D GAIN +") {
+                    help.topic(r_gm, HelpTopic::CfgGainDown, Color::AMBER);
+                    let r_gp = Rect::new(lx + half + 4.0, cy, half, 20.0);
+                    if d.button(r_gp, "3D GAIN +") {
                         self.camera.height_scale = (self.camera.height_scale + 0.10).min(1.20);
                     }
+                    help.topic(r_gp, HelpTopic::CfgGainUp, Color::AMBER);
                     cy += 24.0;
 
-                    if d.button(Rect::new(lx, cy, half, 20.0), if self.paused { "RESUME" } else { "PAUSE" }) {
+                    let r_p = Rect::new(lx, cy, half, 20.0);
+                    if d.button(r_p, if self.paused { "RESUME" } else { "PAUSE" }) {
                         self.paused = !self.paused;
                     }
-                    if d.button(Rect::new(lx + half + 4.0, cy, half, 20.0), "RESET VIEW") {
+                    help.topic(r_p, HelpTopic::CfgPause, Color::AMBER);
+                    let r_rv = Rect::new(lx + half + 4.0, cy, half, 20.0);
+                    if d.button(r_rv, "RESET VIEW") {
                         self.clear_history();
                         self.pending_reset = true;
                         self.camera.preset_iso();
                     }
+                    help.topic(r_rv, HelpTopic::CfgResetView, Color::AMBER);
+                    if show_keycaps {
+                        draw_keycap(d, r_ui, "Z", Color::CYAN);
+                        draw_keycap(d, r_pal, "G", self.palette.accent());
+                        draw_keycap(d, r_sm, "H", Color::CYAN);
+                        draw_keycap(d, r_mq, "Q", Color::AMBER);
+                        draw_keycap(d, r_w, "V", Color::CYAN);
+                        draw_keycap(d, r_g, "B", Color::CYAN);
+                        draw_keycap(d, r_gm, "[", Color::AMBER);
+                        draw_keycap(d, r_gp, "]", Color::AMBER);
+                        draw_keycap(d, r_p, "P", Color::AMBER);
+                        draw_keycap(d, r_rv, "S+R", Color::AMBER);
+                    }
                 }
             }
 
-            d.draw_text("L:NEXT  R:PREV  CFG-:CLOSE", lx, pop.y + pop.h - 14.0, 8.0, Color::MUTED);
+            if show_keycaps {
+                draw_keycap(d, r_tl, "TAB", Color::CYAN);
+            }
         }
+
+        // Persist global VIEW-tab user preferences whenever changed.
+        self.save_user_prefs_if_dirty();
+
+        // Transient HUD toast for modal-free keyboard shortcut feedback.
+        if let Some(toast) = &self.hud_toast {
+            toast.draw(d, self.palette.accent());
+        }
+
+        // Built-in keyboard shortcut cheat sheet (`K` or `Esc` to close).
+        if self.cheat_sheet_open {
+            draw_cheat_sheet(d, self.palette.accent());
+        }
+
+        // Render active Help Mode panel highlight & floating wiki card on top of everything.
+        help.draw(d);
     }
 }
 

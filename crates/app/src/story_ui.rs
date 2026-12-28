@@ -2,6 +2,8 @@
 //! 6-band tone ribbon, full/low-end stereo correlation, sections, event markers, findings/story
 //! list) plus right-rail tonal-balance bars and 20-rule lint scorecard.
 
+use crate::help::{HelpTopic, HelpTracker};
+use crate::keymap::draw_keycap;
 use insigh_dsp::{AnalysisSnapshot, MACRO_LABELS, Slot, WavePeak};
 use insigh_gfx::{Color, Draw, MouseButton, Palette, Rect, Vec2};
 use insigh_lint::{
@@ -74,6 +76,8 @@ pub struct StoryViewState {
     pub cat_expanded: [bool; 5],
     /// Currently hovered finding/story time range `(t0, t1)` highlighted across all lanes.
     pub highlight_span: Option<(f32, f32)>,
+    /// Index of the finding currently selected via keyboard (`J` / `Shift+J`).
+    pub selected_finding: Option<usize>,
     /// Drag-panning state when paused.
     panning: bool,
     /// Smoothly interpolated live playhead time (eliminates 10 ms vs 60 FPS scroll stutter).
@@ -102,6 +106,7 @@ impl StoryViewState {
             list_scroll: 0,
             cat_expanded: [true, false, false, false, false],
             highlight_span: None,
+            selected_finding: None,
             panning: false,
             display_time_s: 0.0,
             pts_a: Vec::with_capacity(512),
@@ -122,9 +127,103 @@ impl StoryViewState {
         self.pan_offset_s = 0.0;
         self.display_time_s = 0.0;
         self.highlight_span = None;
+        self.selected_finding = None;
         self.list_scroll = 0;
         self.version = u64::MAX;
     }
+    /// Toggle the bottom drawer between Findings and Story narrative.
+    pub fn toggle_drawer_tab(&mut self) {
+        self.show_story = !self.show_story;
+        self.list_scroll = 0;
+    }
+
+    /// Expand or collapse a rule category row (`0..5`).
+    pub fn toggle_category(&mut self, idx: usize) {
+        if idx < self.cat_expanded.len() {
+            self.cat_expanded[idx] = !self.cat_expanded[idx];
+        }
+    }
+
+    /// Step keyboard selection to the next (`rev = false`) or previous (`rev = true`)
+    /// `FAIL` or `WARN` finding, expanding its category and highlighting its span.
+    pub fn step_finding(&mut self, rev: bool) -> Option<String> {
+        let indices: Vec<usize> = self
+            .report
+            .findings
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| matches!(f.severity, Severity::Fail | Severity::Warn))
+            .map(|(i, _)| i)
+            .collect();
+        if indices.is_empty() {
+            self.selected_finding = None;
+            return None;
+        }
+        let pos = self
+            .selected_finding
+            .and_then(|sel| indices.iter().position(|&i| i == sel));
+        let next_pos = match (pos, rev) {
+            (Some(p), false) => (p + 1) % indices.len(),
+            (Some(p), true) => (p + indices.len() - 1) % indices.len(),
+            (None, false) => 0,
+            (None, true) => indices.len() - 1,
+        };
+        let f_idx = indices[next_pos];
+        self.selected_finding = Some(f_idx);
+        self.show_story = false;
+        let f = &self.report.findings[f_idx];
+        self.cat_expanded[f.rule.category().index()] = true;
+        self.highlight_span = Some((f.t0, f.t1));
+        Some(format!("{} @ {}", f.rule.code(), fmt_time(f.t0)))
+    }
+
+    /// Pan the timeline by `delta_s` seconds (used when paused).
+    pub fn pan_by(&mut self, delta_s: f32) {
+        let total_s = (self.waves.len() as f32 * 0.01).max(self.slots.len() as f32 * 0.1);
+        let span_s = self
+            .custom_window_s
+            .or_else(|| self.window.seconds())
+            .unwrap_or(total_s)
+            .max(3.0);
+        let max_p = (total_s - span_s).max(0.0);
+        self.pan_offset_s = (self.pan_offset_s + delta_s).clamp(0.0, max_p);
+    }
+
+    /// Multiply the visible time window by `factor`.
+    pub fn zoom_by(&mut self, factor: f32) {
+        let total_s = (self.waves.len() as f32 * 0.01).max(self.slots.len() as f32 * 0.1);
+        let cur = self
+            .custom_window_s
+            .or_else(|| self.window.seconds())
+            .unwrap_or(total_s.max(15.0));
+        self.custom_window_s = Some((cur * factor).clamp(5.0, total_s.max(30.0)));
+    }
+
+    /// Jump to the start (`0:00`) of the take when paused.
+    pub fn jump_start(&mut self) {
+        let total_s = (self.waves.len() as f32 * 0.01).max(self.slots.len() as f32 * 0.1);
+        let span_s = self
+            .custom_window_s
+            .or_else(|| self.window.seconds())
+            .unwrap_or(total_s)
+            .max(3.0);
+        self.pan_offset_s = (total_s - span_s).max(0.0);
+    }
+
+    /// Jump to the live right edge.
+    pub fn jump_live(&mut self) {
+        self.pan_offset_s = 0.0;
+    }
+
+    /// Scroll the bottom Findings / Story list by `delta` rows.
+    pub fn scroll_list(&mut self, delta: i32) {
+        if delta < 0 {
+            self.list_scroll = self.list_scroll.saturating_sub((-delta) as usize);
+        } else {
+            self.list_scroll = self.list_scroll.saturating_add(delta as usize);
+        }
+    }
+
     pub fn sync_from(&mut self, store: &StoryStore) {
         if self.version == store.version {
             return;
@@ -148,15 +247,18 @@ impl StoryViewState {
         plot: Rect,
         paused: bool,
         palette: Palette,
+        show_keycaps: bool,
+        help: &mut HelpTracker,
     ) -> StoryActions {
         let mut actions = StoryActions::default();
-        let hairline = Color::rgb(30, 34, 44);
-        let lane_bg = Color::rgb(12, 14, 19);
+        let theme = d.theme;
+        let hairline = theme.hairline;
+        let lane_bg = theme.lane_bg;
 
-        // --- Compact STORY sub-toolbar (22 px) ---
-        let bar_h = 22.0;
+        // --- Compact STORY sub-toolbar (28 px, generous button vpadding) ---
+        let bar_h = 28.0;
         let bar = Rect::new(plot.x, plot.y, plot.w, bar_h);
-        d.draw_rectangle_rec(bar, Color::rgb(14, 16, 22));
+        d.draw_rectangle_rec(bar, theme.bar_bg);
         d.draw_line_ex(
             Vec2::new(bar.x, bar.y + bar_h),
             Vec2::new(bar.x + bar.w, bar.y + bar_h),
@@ -165,37 +267,53 @@ impl StoryViewState {
         );
 
         let mut bx = bar.x + 6.0;
-        let by = bar.y + 3.0;
-        let bh = 16.0;
+        let by = bar.y + 4.0;
+        let bh = 20.0;
 
-        if d.tab(Rect::new(bx, by, 30.0, bh), "15S", self.window == TimeWindow::Sec15 && self.custom_window_s.is_none()) {
+        let r_15s = Rect::new(bx, by, 30.0, bh);
+        if d.tab(r_15s, "15S", self.window == TimeWindow::Sec15 && self.custom_window_s.is_none()) {
             self.window = TimeWindow::Sec15;
             self.custom_window_s = None;
             self.pan_offset_s = 0.0;
         }
+        help.topic(r_15s, HelpTopic::StoryWin15s, Color::CYAN);
         bx += 33.0;
-        if d.tab(Rect::new(bx, by, 30.0, bh), "30S", self.window == TimeWindow::Sec30 && self.custom_window_s.is_none()) {
+        let r_30s = Rect::new(bx, by, 30.0, bh);
+        if d.tab(r_30s, "30S", self.window == TimeWindow::Sec30 && self.custom_window_s.is_none()) {
             self.window = TimeWindow::Sec30;
             self.custom_window_s = None;
             self.pan_offset_s = 0.0;
         }
+        help.topic(r_30s, HelpTopic::StoryWin30s, Color::CYAN);
         bx += 33.0;
-        if d.tab(Rect::new(bx, by, 26.0, bh), "2M", self.window == TimeWindow::Min2 && self.custom_window_s.is_none()) {
+        let r_2m = Rect::new(bx, by, 26.0, bh);
+        if d.tab(r_2m, "2M", self.window == TimeWindow::Min2 && self.custom_window_s.is_none()) {
             self.window = TimeWindow::Min2;
             self.custom_window_s = None;
             self.pan_offset_s = 0.0;
         }
+        help.topic(r_2m, HelpTopic::StoryWin2m, Color::CYAN);
         bx += 29.0;
-        if d.tab(Rect::new(bx, by, 28.0, bh), "ALL", self.window == TimeWindow::All && self.custom_window_s.is_none()) {
+        let r_all = Rect::new(bx, by, 28.0, bh);
+        if d.tab(r_all, "ALL", self.window == TimeWindow::All && self.custom_window_s.is_none()) {
             self.window = TimeWindow::All;
             self.custom_window_s = None;
             self.pan_offset_s = 0.0;
         }
+        help.topic(r_all, HelpTopic::StoryWinAll, Color::CYAN);
         bx += 34.0;
 
+        // Fixed widths computed from the longest label so buttons never jitter while cycling.
         let deliv_lbl = format!("DLV:{}", self.profile.delivery.label());
-        let deliv_w = (deliv_lbl.len() as f32 * 6.0 + 10.0).max(64.0);
-        match d.cycle_button(Rect::new(bx, by, deliv_w, bh), &deliv_lbl) {
+        let max_deliv_chars = insigh_lint::DeliveryProfile::ALL
+            .iter()
+            .map(|p| p.label().len())
+            .max()
+            .unwrap_or(8)
+            + 4;
+        let deliv_w = max_deliv_chars as f32 * 6.0 + 16.0;
+        let deliv_r = Rect::new(bx, by, deliv_w, bh);
+        match d.cycle_button(deliv_r, &deliv_lbl) {
             1 => {
                 self.profile.delivery = self.profile.delivery.next();
                 actions.profile_changed = Some(self.profile);
@@ -206,11 +324,30 @@ impl StoryViewState {
             }
             _ => {}
         }
+        help.topic_live(
+            deliv_r,
+            HelpTopic::StoryDelivery,
+            Some(format!("TGT {:.0} LUFS", self.profile.delivery.target_lufs())),
+            None,
+            Color::AMBER,
+        );
         bx += deliv_w + 4.0;
 
         let ref_lbl = format!("REF:{}", self.profile.reference.label());
-        let ref_w = (ref_lbl.len() as f32 * 6.0 + 10.0).max(92.0);
-        match d.cycle_button(Rect::new(bx, by, ref_w, bh), &ref_lbl) {
+        let max_ref_chars = [
+            insigh_lint::ReferenceProfile::Commercial45,
+            insigh_lint::ReferenceProfile::BassHeavy,
+            insigh_lint::ReferenceProfile::BandRock,
+            insigh_lint::ReferenceProfile::AcousticOrchestral,
+        ]
+        .iter()
+        .map(|p| p.label().len())
+        .max()
+        .unwrap_or(15)
+            + 4;
+        let ref_w = max_ref_chars as f32 * 6.0 + 16.0;
+        let ref_r = Rect::new(bx, by, ref_w, bh);
+        match d.cycle_button(ref_r, &ref_lbl) {
             1 => {
                 self.profile.reference = self.profile.reference.next();
                 actions.profile_changed = Some(self.profile);
@@ -221,6 +358,13 @@ impl StoryViewState {
             }
             _ => {}
         }
+        help.topic_live(
+            ref_r,
+            HelpTopic::StoryReference,
+            Some(format!("{:.1} dB/oct", self.profile.reference.target_tilt_db_per_oct())),
+            None,
+            Color::GREEN,
+        );
 
         // Right-aligned LIVE timer + EXPORT JSON + RESET buttons
         let reset_r = Rect::new(bar.x + bar.w - 42.0, by, 36.0, bh);
@@ -228,8 +372,21 @@ impl StoryViewState {
         if d.button(export_r, "JSON") {
             actions.export_json = true;
         }
+        help.topic(export_r, HelpTopic::StoryExportJson, Color::CYAN);
         if d.button(reset_r, "RST") {
             actions.reset_take = true;
+        }
+        help.topic(reset_r, HelpTopic::StoryReset, Color::AMBER);
+
+        if show_keycaps {
+            draw_keycap(d, r_15s, "6", Color::CYAN);
+            draw_keycap(d, r_30s, "7", Color::CYAN);
+            draw_keycap(d, r_2m, "8", Color::CYAN);
+            draw_keycap(d, r_all, "9", Color::CYAN);
+            draw_keycap(d, deliv_r, "D", Color::AMBER);
+            draw_keycap(d, ref_r, "T", Color::GREEN);
+            draw_keycap(d, export_r, "E", Color::CYAN);
+            draw_keycap(d, reset_r, "R", Color::AMBER);
         }
 
         let content = Rect::new(plot.x, plot.y + bar_h + 1.0, plot.w, (plot.h - bar_h - 1.0).max(100.0));
@@ -244,12 +401,14 @@ impl StoryViewState {
         };
         let live_x = export_r.x - live_lbl.len() as f32 * 6.0 - 8.0;
         if live_x > bx + ref_w + 4.0 {
-            d.draw_text(
-                &live_lbl,
-                live_x,
-                by + 4.0,
-                8.0,
-                if paused { Color::AMBER } else { Color::GREEN },
+            let live_col = if paused { Color::AMBER } else { Color::GREEN };
+            d.draw_text(&live_lbl, live_x, by + 4.0, 8.0, live_col);
+            help.topic_live(
+                Rect::new(live_x - 3.0, by, live_lbl.len() as f32 * 6.0 + 6.0, bh),
+                HelpTopic::StoryLiveClock,
+                Some(if paused { "PAUSED".to_owned() } else { "LIVE".to_owned() }),
+                None,
+                live_col,
             );
         }
 
@@ -355,6 +514,13 @@ impl StoryViewState {
             }
         }
         d.draw_line_ex(Vec2::new(r_sec.x, r_sec.y + r_sec.h), Vec2::new(r_sec.x + r_sec.w, r_sec.y + r_sec.h), 1.0, hairline);
+        help.topic_live(
+            r_sec,
+            HelpTopic::StorySectionStrip,
+            Some(format!("{} SEC", self.report.sections.len())),
+            None,
+            Color::AMBER,
+        );
 
         // --- 2. Waveform lane (world-index-aligned dual-layer peak + body ribbon; zero scroll twitch) ---
         d.draw_rectangle_rec(r_wave, lane_bg);
@@ -476,6 +642,7 @@ impl StoryViewState {
         }
         d.draw_text("WAVE", r_wave.x + 4.0, r_wave.y + 3.0, 8.0, Color::MUTED);
         d.draw_line_ex(Vec2::new(r_wave.x, r_wave.y + r_wave.h), Vec2::new(r_wave.x + r_wave.w, r_wave.y + r_wave.h), 1.0, hairline);
+        help.topic(r_wave, HelpTopic::StoryWaveLane, Color::CYAN);
 
         // --- 3. Loudness lane (M thin, S bold cyan, I gold, target line) ---
         d.draw_rectangle_rec(r_loud, lane_bg);
@@ -524,6 +691,22 @@ impl StoryViewState {
         d.draw_text("LUFS M/S/I", r_loud.x + 4.0, r_loud.y + 3.0, 8.0, Color::MUTED);
         d.draw_text(&format!("TGT {tgt:.0}"), r_loud.x + r_loud.w - 48.0, (ty - 9.0).max(r_loud.y + 2.0), 8.0, Color::AMBER);
         d.draw_line_ex(Vec2::new(r_loud.x, r_loud.y + r_loud.h), Vec2::new(r_loud.x + r_loud.w, r_loud.y + r_loud.h), 1.0, hairline);
+        let loud_badge = if self.report.summary.integrated_lufs.is_finite() {
+            Some(format!("I {:+.1} LUFS", self.report.summary.integrated_lufs))
+        } else {
+            None
+        };
+        let loud_quip = if self.report.summary.integrated_lufs.is_finite()
+            && self.report.summary.integrated_lufs > tgt + 2.5
+        {
+            Some(format!(
+                "+{:.1} dB past target - Spotify normalization is about to humble this.",
+                self.report.summary.integrated_lufs - tgt
+            ))
+        } else {
+            None
+        };
+        help.topic_live(r_loud, HelpTopic::StoryLoudnessLane, loud_badge, loud_quip, Color::CYAN);
 
         // --- 4. Dynamics lane (PSR over Dynameter zones: <6 red, 6-8 amber, 8-12 green, >12 cyan) ---
         d.draw_rectangle_rec(r_dyn, lane_bg);
@@ -551,6 +734,31 @@ impl StoryViewState {
         }
         d.draw_text("PSR", r_dyn.x + 4.0, r_dyn.y + 3.0, 8.0, Color::MUTED);
         d.draw_line_ex(Vec2::new(r_dyn.x, r_dyn.y + r_dyn.h), Vec2::new(r_dyn.x + r_dyn.w, r_dyn.y + r_dyn.h), 1.0, hairline);
+        let last_psr = self.slots.last().map(|s| s.psr_db).unwrap_or(f32::NAN);
+        let (psr_badge, psr_quip, psr_col) = if last_psr.is_finite() {
+            if last_psr < 6.0 {
+                (
+                    Some(format!("{last_psr:.1} dB")),
+                    Some("Certified Sosig waveform! Back off the limiter so the snare survives.".to_owned()),
+                    Color::RED,
+                )
+            } else if last_psr < 8.0 {
+                (
+                    Some(format!("{last_psr:.1} dB")),
+                    Some("Heavy club density - loud, just don't fry everyone's ears.".to_owned()),
+                    Color::AMBER,
+                )
+            } else {
+                (
+                    Some(format!("{last_psr:.1} dB")),
+                    Some("Clean punch, actual transients! Rare bedroom producer W.".to_owned()),
+                    Color::GREEN,
+                )
+            }
+        } else {
+            (None, None, Color::GREEN)
+        };
+        help.topic_live(r_dyn, HelpTopic::StoryPsrLane, psr_badge, psr_quip, psr_col);
 
         // --- 5. Timbre / Spectral Centroid curve (artistic brightness & warmth flow, using active palette) ---
         d.draw_rectangle_rec(r_tone, lane_bg);
@@ -580,6 +788,13 @@ impl StoryViewState {
         }
         d.draw_text("TIMBRE", r_tone.x + 4.0, r_tone.y + 3.0, 8.0, Color::MUTED);
         d.draw_line_ex(Vec2::new(r_tone.x, r_tone.y + r_tone.h), Vec2::new(r_tone.x + r_tone.w, r_tone.y + r_tone.h), 1.0, hairline);
+        let last_cent = self.slots.last().map(|s| s.centroid_hz).unwrap_or(0.0);
+        let cent_badge = if last_cent > 20.0 {
+            Some(format!("{last_cent:.0} Hz"))
+        } else {
+            None
+        };
+        help.topic_live(r_tone, HelpTopic::StoryTimbreLane, cent_badge, None, palette.accent());
 
         // --- 6. Stereo lane (full-band + low-end <150 Hz correlation) ---
         d.draw_rectangle_rec(r_stereo, lane_bg);
@@ -609,6 +824,24 @@ impl StoryViewState {
         }
         d.draw_text("CORR/LOW", r_stereo.x + 4.0, r_stereo.y + 3.0, 8.0, Color::MUTED);
         d.draw_line_ex(Vec2::new(r_stereo.x, r_stereo.y + r_stereo.h), Vec2::new(r_stereo.x + r_stereo.w, r_stereo.y + r_stereo.h), 1.0, hairline);
+        let (st_badge, st_quip, st_col) = if let Some(sl) = self.slots.last() {
+            if sl.corr < 0.0 || sl.corr_low < 0.2 {
+                (
+                    Some(format!("C{:+.2} L{:+.2}", sl.corr, sl.corr_low)),
+                    Some("Phase crime! Mono club PA or JBL Flip is going to delete this.".to_owned()),
+                    Color::RED,
+                )
+            } else {
+                (
+                    Some(format!("C{:+.2} L{:+.2}", sl.corr, sl.corr_low)),
+                    None,
+                    Color::GREEN,
+                )
+            }
+        } else {
+            (None, None, Color::GREEN)
+        };
+        help.topic_live(r_stereo, HelpTopic::StoryStereoLane, st_badge, st_quip, st_col);
 
         // Highlight span from hovered finding/story row across all lanes
         if let Some((ht0, ht1)) = self.highlight_span {
@@ -657,31 +890,43 @@ impl StoryViewState {
             let rw = readout.len() as f32 * 6.0 + 10.0;
             let rx_box = (mouse.x + 8.0).min(lanes_rect.x + lanes_rect.w - rw - 4.0);
             let ry_box = r_wave.y + 4.0;
-            d.draw_rectangle_rec(Rect::new(rx_box, ry_box, rw, 15.0), Color::rgba(14, 16, 22, 230));
+            let readout_box = Rect::new(rx_box, ry_box, rw, 15.0);
+            d.draw_rectangle_rec(readout_box, Color::rgba(14, 16, 22, 230));
             d.draw_text(&readout, rx_box + 5.0, ry_box + 4.0, 8.0, palette.accent());
+            help.avoid(readout_box);
         }
 
         // --- 7. Bottom Findings / Story list ---
-        d.draw_rectangle_rec(r_list, Color::rgb(11, 13, 18));
+        d.draw_rectangle_rec(r_list, d.theme.bg);
+        help.topic(r_list, HelpTopic::StoryDrawerPanel, Color::CYAN);
         let hdr_y = r_list.y + 3.0;
         let (nf, nw, ni) = self.report.severity_counts();
         let f_lbl = format!("FINDINGS {}F {}W {}I", nf, nw, ni);
-        let f_w = f_lbl.len() as f32 * 6.0 + 10.0;
-        if d.tab(Rect::new(r_list.x + 6.0, hdr_y, f_w, 16.0), &f_lbl, !self.show_story) {
+        let (f_tw, _) = d.measure_text(&f_lbl, 10.0);
+        // Minimum width fits "FINDINGS 00F 00W 00I" comfortably so the tab never jitters.
+        let f_w = (f_tw + 16.0).max(148.0);
+        let f_tab = Rect::new(r_list.x + 6.0, hdr_y, f_w, 20.0);
+        if d.tab(f_tab, &f_lbl, !self.show_story) {
             self.show_story = false;
             self.list_scroll = 0;
         }
-        if d.tab(Rect::new(r_list.x + 10.0 + f_w, hdr_y, 58.0, 16.0), "STORY", self.show_story) {
+        help.topic(f_tab, HelpTopic::StoryFindingsTab, Color::CYAN);
+        let s_tab = Rect::new(r_list.x + 10.0 + f_w, hdr_y, 58.0, 20.0);
+        if d.tab(s_tab, "STORY", self.show_story) {
             self.show_story = true;
             self.list_scroll = 0;
+        }
+        help.topic(s_tab, HelpTopic::StoryNarrativeTab, Color::CYAN);
+        if show_keycaps {
+            draw_keycap(d, f_tab, "N", Color::CYAN);
         }
         if let Some(path) = &self.last_export_path {
             let short = path.rsplit(['/', '\\']).next().unwrap_or(path);
             let msg = format!("SAVED: {short}");
-            d.draw_text(&msg, r_list.x + r_list.w - msg.len() as f32 * 6.0 - 8.0, hdr_y + 4.0, 8.0, Color::GREEN);
+            d.draw_text(&msg, r_list.x + r_list.w - msg.len() as f32 * 6.0 - 8.0, hdr_y + 6.0, 8.0, Color::GREEN);
         }
 
-        let list_body = Rect::new(r_list.x, r_list.y + 22.0, r_list.w, (r_list.h - 22.0).max(16.0));
+        let list_body = Rect::new(r_list.x, r_list.y + 26.0, r_list.w, (r_list.h - 26.0).max(16.0));
         let row_h = 14.0;
         let max_rows = (list_body.h / row_h).floor().max(1.0) as usize;
 
@@ -693,7 +938,10 @@ impl StoryViewState {
             }
         }
 
-        self.highlight_span = None;
+        self.highlight_span = self
+            .selected_finding
+            .and_then(|idx| self.report.findings.get(idx))
+            .map(|f| (f.t0, f.t1));
         if !self.show_story {
             // Collapsible category-grouped findings list (keeps overview compact & scannable)
             enum ListRow<'a> {
@@ -763,12 +1011,30 @@ impl StoryViewState {
                         };
                         let hdr = format!("[{arrow}] {}  ({status})", cat.label());
                         d.draw_text(&hdr, row_r.x + 12.0, ry + 3.0, 8.0, Color::TEXT);
+                        help.topic_live(
+                            row_r,
+                            HelpTopic::StoryRuleCategory(cat),
+                            Some(status),
+                            None,
+                            dot_c,
+                        );
                     }
                     ListRow::Item(f) => {
                         if row_r.contains(mouse) {
                             d.draw_rectangle_rec(row_r, Color::rgba(255, 255, 255, 16));
                             self.highlight_span = Some((f.t0, f.t1));
                         }
+                        let st = match f.severity {
+                            Severity::Fail => CheckStatus::Fail,
+                            Severity::Warn => CheckStatus::Warn,
+                            Severity::Info => CheckStatus::Info,
+                        };
+                        help.rule(
+                            row_r,
+                            f.rule,
+                            st,
+                            Some(format!("At {}: {}", fmt_time(f.t0), f.msg)),
+                        );
                         let dot_c = match f.severity {
                             Severity::Fail => Color::RED,
                             Severity::Warn => Color::AMBER,
@@ -823,11 +1089,13 @@ impl StoryViewState {
         hairline: Color,
         snapshot: &AnalysisSnapshot,
         vec_pts: &[Vec2],
+        help: &mut HelpTracker,
     ) {
         let pad = 10.0;
         let sum = &self.report.summary;
         let deliv = self.profile.delivery;
         let mut y = body_y + 8.0;
+        let loud_sec_y0 = body_y;
 
         // 1. Loudness + normalization readout
         let i_val = if sum.integrated_lufs.is_finite() {
@@ -882,7 +1150,23 @@ impl StoryViewState {
             tp_col,
         );
         y += 14.0;
+        let loud_panel = Rect::new(rx, loud_sec_y0, (w - rx).max(40.0), y - loud_sec_y0);
+        let tp_quip = if tp.is_finite() && tp > tp_ceil {
+            Some(format!(
+                "It's clipping bro! TP {tp:+.1} > {tp_ceil:+.1} dBTP ceiling."
+            ))
+        } else {
+            None
+        };
+        help.topic_live(
+            loud_panel,
+            HelpTopic::StoryRailLoudness,
+            if i_val.is_finite() { Some(format!("{i_val:+.1} LUFS")) } else { None },
+            tp_quip,
+            tp_col,
+        );
         d.draw_line_ex(Vec2::new(rx, y), Vec2::new(w, y), 1.0, hairline);
+        let eq_sec_y0 = y;
         y += 8.0;
 
         // 2. Actionable EQ Move Guide (exact dB deltas for Pro-Q or Slave EQ Match; full overlay lives in SPEC)
@@ -910,17 +1194,35 @@ impl StoryViewState {
             y += 11.0;
         }
         y += 4.0;
+        let eq_panel = Rect::new(rx, eq_sec_y0, (w - rx).max(40.0), y - eq_sec_y0);
+        help.topic_live(
+            eq_panel,
+            HelpTopic::StoryRailEqGuide,
+            Some(format!("TILT {:.1}", sum.tilt_db_per_oct)),
+            None,
+            Color::CYAN,
+        );
         d.draw_line_ex(Vec2::new(rx, y), Vec2::new(w, y), 1.0, hairline);
+        let sc_sec_y0 = y;
         y += 8.0;
 
         // 3. 20-rule Lint Scorecard (2 rows x 10 dots)
         let (nf, nw, ni) = self.report.severity_counts();
+        let sc_header_col = if nf > 0 { Color::RED } else if nw > 0 { Color::AMBER } else { Color::GREEN };
+        let sc_panel_h = 12.0 + 2.0 * (10.0 + 4.0) + 2.0 + 12.0 + 8.0;
+        help.topic_live(
+            Rect::new(rx, sc_sec_y0, (w - rx).max(40.0), sc_panel_h),
+            HelpTopic::StoryRailScorecard,
+            Some(format!("{nf}F {nw}W {ni}I")),
+            None,
+            sc_header_col,
+        );
         d.draw_text(
             &format!("LINT 20  {}F {}W {}I", nf, nw, ni),
             rx + pad,
             y,
             8.0,
-            if nf > 0 { Color::RED } else if nw > 0 { Color::AMBER } else { Color::GREEN },
+            sc_header_col,
         );
         y += 12.0;
         let dot_cols = 10usize;
@@ -941,6 +1243,7 @@ impl StoryViewState {
                 CheckStatus::Fail => Color::RED,
             };
             d.draw_rectangle_rec(dr, c);
+            help.rule(dr, sc.rule, sc.status, None);
             if dr.contains(mouse) {
                 hovered_rule = Some(sc.rule.code());
                 d.draw_rectangle_lines(dr, 1.0, Color::WHITE);
@@ -949,8 +1252,6 @@ impl StoryViewState {
         y += 2.0 * (dot_h + 4.0) + 2.0;
         if let Some(code) = hovered_rule {
             d.draw_text(code, rx + pad, y, 8.0, Color::WHITE);
-        } else {
-            d.draw_text("HOVER DOT FOR RULE", rx + pad, y, 8.0, Color::MUTED);
         }
         y += 12.0;
         d.draw_line_ex(Vec2::new(rx, y), Vec2::new(w, y), 1.0, hairline);
@@ -959,14 +1260,16 @@ impl StoryViewState {
         // 4. Compact Vectorscope + Full-band & Low-end correlation bars
         let scope_h = (h - y - 34.0).max(56.0);
         let scope = Rect::new(rx + pad, y, rw, scope_h);
-        d.draw_rectangle_rec(scope, Color::rgb(12, 14, 19));
+        d.draw_rectangle_rec(scope, d.theme.lane_bg);
+        d.draw_rectangle_lines(scope, 1.0, hairline);
         let scx = scope.x + scope.w * 0.5;
         let scy = scope.y + scope.h * 0.5;
         d.draw_line_ex(Vec2::new(scx, scope.y), Vec2::new(scx, scope.y + scope.h), 1.0, Color::rgb(26, 30, 38));
         d.draw_line_ex(Vec2::new(scope.x, scy), Vec2::new(scope.x + scope.w, scy), 1.0, Color::rgb(26, 30, 38));
         d.draw_vector_points(scope, vec_pts, Color::rgba(58, 224, 152, 215));
+        help.topic(scope, HelpTopic::StoryRailVectorscope, Color::GREEN);
 
-        let draw_corr = |d: &mut Draw, cy: f32, val: f32, tag: &str| {
+        let draw_corr = |d: &mut Draw, cy: f32, val: f32, tag: &str| -> (Rect, Color) {
             let bar = Rect::new(rx + pad, cy, rw, 6.0);
             d.draw_rectangle_rec(bar, Color::rgb(16, 18, 24));
             let mx = bar.x + bar.w * 0.5;
@@ -974,10 +1277,33 @@ impl StoryViewState {
             let col = if val < 0.0 { Color::RED } else if val < 0.5 { Color::AMBER } else { Color::GREEN };
             d.draw_rectangle_rec(Rect::new(cx.min(mx), bar.y + 1.0, (cx - mx).abs().max(2.0), bar.h - 2.0), col);
             d.draw_text(&format!("{tag}{val:+.2}"), bar.x, bar.y + 8.0, 8.0, Color::MUTED);
+            (Rect::new(bar.x, bar.y - 1.0, bar.w, 16.0), col)
         };
         let last_low = self.slots.last().map(|s| s.corr_low).unwrap_or(1.0);
-        draw_corr(d, scope.y + scope.h + 4.0, snapshot.stereo.correlation, "C");
-        draw_corr(d, scope.y + scope.h + 19.0, last_low, "LOW");
+        let (c_r, c_col) = draw_corr(d, scope.y + scope.h + 4.0, snapshot.stereo.correlation, "C");
+        help.topic_live(
+            c_r,
+            HelpTopic::StoryRailCorrFull,
+            Some(format!("{:+.2}", snapshot.stereo.correlation)),
+            if snapshot.stereo.correlation < 0.0 {
+                Some("Out-of-phase! Mono fold-down is about to Thanos-snap this.".to_owned())
+            } else {
+                None
+            },
+            c_col,
+        );
+        let (l_r, l_col) = draw_corr(d, scope.y + scope.h + 19.0, last_low, "LOW");
+        help.topic_live(
+            l_r,
+            HelpTopic::StoryRailCorrLow,
+            Some(format!("{:+.2}", last_low)),
+            if last_low < 0.35 {
+                Some("Stereo sub alert! Mono your 808/bass below 120 Hz.".to_owned())
+            } else {
+                None
+            },
+            l_col,
+        );
     }
 }
 

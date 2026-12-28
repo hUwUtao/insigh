@@ -11,7 +11,7 @@ use insigh_dsp::{
     AnalysisSnapshot, Analyzer, AnalyzerConfig, ChannelLayout, Outputs, Slot, SpectrumFrame,
     VecPoint, WavePeak,
 };
-use insigh_gfx::{App, Draw, Gpu, SoftwareBackend, png};
+use insigh_gfx::{App, Draw, Gpu, SoftwareBackend, Vec2, png};
 use insigh_lint::{LintEngine, StoryStore, to_json};
 use std::f64::consts::TAU;
 
@@ -96,10 +96,15 @@ fn main() {
     let mut tab = ViewTab::Spectrum;
     let mut layout = ChannelLayout::Stereo;
     let mut mesh = MeshQuality::High;
+    let mut palette: Option<insigh_gfx::Palette> = None;
     let mut scenario = Scenario::Default;
     let mut seconds: Option<f64> = None;
     let mut wav_path: Option<String> = None;
     let mut cfg_open = false;
+    let mut help_mode = false;
+    let mut alt_down = false;
+    let mut cheat_sheet = false;
+    let mut mouse_pos: Option<Vec2> = None;
     let mut png_path = "insigh_shot.png".to_owned();
     let mut json_path: Option<String> = None;
 
@@ -138,6 +143,16 @@ fn main() {
                 };
                 i += 2;
             }
+            "--palette" if i + 1 < args.len() => {
+                palette = Some(match args[i + 1].as_str() {
+                    "cyan" => insigh_gfx::Palette::Cyan,
+                    "viridis" => insigh_gfx::Palette::Viridis,
+                    "plasma" => insigh_gfx::Palette::Plasma,
+                    "mono" => insigh_gfx::Palette::Mono,
+                    _ => insigh_gfx::Palette::Inferno,
+                });
+                i += 2;
+            }
             "--scenario" if i + 1 < args.len() => {
                 scenario = match args[i + 1].as_str() {
                     "song" => Scenario::Song,
@@ -161,6 +176,26 @@ fn main() {
             "--cfg" => {
                 cfg_open = true;
                 i += 1;
+            }
+            "--help" => {
+                help_mode = true;
+                i += 1;
+            }
+            "--alt" => {
+                alt_down = true;
+                i += 1;
+            }
+            "--cheatsheet" => {
+                cheat_sheet = true;
+                i += 1;
+            }
+            "--mouse" if i + 1 < args.len() => {
+                if let Some((xs, ys)) = args[i + 1].split_once(',') {
+                    if let (Ok(x), Ok(y)) = (xs.parse::<f32>(), ys.parse::<f32>()) {
+                        mouse_pos = Some(Vec2::new(x, y));
+                    }
+                }
+                i += 2;
             }
             "--png" if i + 1 < args.len() => {
                 png_path = args[i + 1].clone();
@@ -200,7 +235,20 @@ fn main() {
     let mut view = AnalyzerView::new();
     view.tab = tab;
     view.set_mesh_quality(mesh);
+    if let Some(pal) = palette {
+        let mut p = view.export_user_prefs();
+        p.palette = match pal {
+            insigh_gfx::Palette::Inferno => 0,
+            insigh_gfx::Palette::Cyan => 1,
+            insigh_gfx::Palette::Viridis => 2,
+            insigh_gfx::Palette::Plasma => 3,
+            insigh_gfx::Palette::Mono => 4,
+        };
+        view.apply_user_prefs(p);
+    }
     view.config_open = cfg_open;
+    view.help_mode = help_mode;
+    view.cheat_sheet_open = cheat_sheet;
     let mut gpu = Gpu::new();
     view.init(&mut gpu);
 
@@ -342,6 +390,12 @@ fn main() {
     view.story_view.sync_from(&store);
 
     draw.begin_frame(w as f32, h as f32);
+    draw.input.modifiers.alt = alt_down;
+    draw.input.window_focused = true;
+    if let Some(m) = mouse_pos {
+        draw.input.mouse = m;
+        draw.input.prev_mouse = m;
+    }
     view.frame(&mut draw);
     backend.render(&draw);
 

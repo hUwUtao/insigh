@@ -10,7 +10,7 @@
 
 use crate::ui::AnalyzerView;
 use crate::{SharedHub, WorkerCmd};
-use insigh_gfx::{App, Draw, GlBackend, Gpu, SoftwareBackend, Vec2};
+use insigh_gfx::{App, Draw, GlBackend, Gpu, Key, Modifiers, SoftwareBackend, Vec2};
 use insigh_rt::{Consumer, Producer, ring};
 use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 use std::mem::size_of;
@@ -50,8 +50,18 @@ const WS_CLIPCHILDREN: DWORD = 0x0200_0000;
 const GWLP_USERDATA: c_int = -21;
 
 const WM_SIZE: UINT = 0x0005;
+const WM_SETFOCUS: UINT = 0x0007;
+const WM_KILLFOCUS: UINT = 0x0008;
 const WM_ERASEBKGND: UINT = 0x0014;
+const WM_KEYDOWN: UINT = 0x0100;
+const WM_KEYUP: UINT = 0x0101;
+const WM_SYSKEYDOWN: UINT = 0x0104;
+const WM_SYSKEYUP: UINT = 0x0105;
 const WM_MOUSEMOVE: UINT = 0x0200;
+
+const VK_SHIFT: c_int = 0x10;
+const VK_CONTROL: c_int = 0x11;
+const VK_MENU: c_int = 0x12;
 const WM_LBUTTONDOWN: UINT = 0x0201;
 const WM_LBUTTONUP: UINT = 0x0202;
 const WM_RBUTTONDOWN: UINT = 0x0204;
@@ -207,8 +217,94 @@ unsafe extern "system" {
     fn LoadCursorW(h_instance: HINSTANCE, lp_cursor_name: *const u16) -> HCURSOR;
     fn SetCapture(h_wnd: HWND) -> HWND;
     fn ReleaseCapture() -> BOOL;
+    fn SetFocus(h_wnd: HWND) -> HWND;
+    fn GetParent(h_wnd: HWND) -> HWND;
+    fn PostMessageW(h_wnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> BOOL;
+    fn GetKeyState(n_virt_key: c_int) -> i16;
     fn GetDC(h_wnd: HWND) -> HDC;
     fn ReleaseDC(h_wnd: HWND, h_dc: HDC) -> c_int;
+}
+
+/// Map a Win32 virtual-key code (`VK_*`) to an [`insigh_gfx::Key`].
+/// `VK_SPACE` (`0x20`) intentionally returns `None` so Space always passes through to the DAW.
+fn map_vk(vk: usize) -> Option<Key> {
+    match vk {
+        0x41 => Some(Key::A),
+        0x42 => Some(Key::B),
+        0x43 => Some(Key::C),
+        0x44 => Some(Key::D),
+        0x45 => Some(Key::E),
+        0x46 => Some(Key::F),
+        0x47 => Some(Key::G),
+        0x48 => Some(Key::H),
+        0x49 => Some(Key::I),
+        0x4A => Some(Key::J),
+        0x4B => Some(Key::K),
+        0x4C => Some(Key::L),
+        0x4D => Some(Key::M),
+        0x4E => Some(Key::N),
+        0x4F => Some(Key::O),
+        0x50 => Some(Key::P),
+        0x51 => Some(Key::Q),
+        0x52 => Some(Key::R),
+        0x53 => Some(Key::S),
+        0x54 => Some(Key::T),
+        0x55 => Some(Key::U),
+        0x56 => Some(Key::V),
+        0x57 => Some(Key::W),
+        0x58 => Some(Key::X),
+        0x59 => Some(Key::Y),
+        0x5A => Some(Key::Z),
+        0x30 => Some(Key::Num0),
+        0x31 => Some(Key::Num1),
+        0x32 => Some(Key::Num2),
+        0x33 => Some(Key::Num3),
+        0x34 => Some(Key::Num4),
+        0x35 => Some(Key::Num5),
+        0x36 => Some(Key::Num6),
+        0x37 => Some(Key::Num7),
+        0x38 => Some(Key::Num8),
+        0x39 => Some(Key::Num9),
+        0x70 => Some(Key::F1),
+        0x71 => Some(Key::F2),
+        0x72 => Some(Key::F3),
+        0x73 => Some(Key::F4),
+        0x74 => Some(Key::F5),
+        0x75 => Some(Key::F6),
+        0x76 => Some(Key::F7),
+        0x77 => Some(Key::F8),
+        0x78 => Some(Key::F9),
+        0x79 => Some(Key::F10),
+        0x7A => Some(Key::F11),
+        0x7B => Some(Key::F12),
+        0x1B => Some(Key::Escape),
+        0x09 => Some(Key::Tab),
+        0x0D => Some(Key::Enter),
+        0xBD => Some(Key::Minus),
+        0xBB => Some(Key::Equal),
+        0xDB => Some(Key::BracketLeft),
+        0xDD => Some(Key::BracketRight),
+        0xBC => Some(Key::Comma),
+        0xBF => Some(Key::Slash),
+        0x25 => Some(Key::Left),
+        0x26 => Some(Key::Up),
+        0x27 => Some(Key::Right),
+        0x28 => Some(Key::Down),
+        0x24 => Some(Key::Home),
+        0x23 => Some(Key::End),
+        0x21 => Some(Key::PageUp),
+        0x22 => Some(Key::PageDown),
+        _ => None,
+    }
+}
+
+#[inline]
+unsafe fn win32_mods() -> Modifiers {
+    Modifiers {
+        shift: unsafe { GetKeyState(VK_SHIFT) } < 0,
+        ctrl: unsafe { GetKeyState(VK_CONTROL) } < 0,
+        alt: unsafe { GetKeyState(VK_MENU) } < 0,
+    }
 }
 
 #[link(name = "gdi32")]
@@ -251,6 +347,9 @@ enum WinEvent {
     Button { btn: u8, down: bool, x: f32, y: f32 },
     Wheel(f32),
     Resize(u32, u32),
+    KeyPress(Key, Modifiers),
+    Mods(Modifiers),
+    Focus(bool),
 }
 
 struct WndUserData {
@@ -282,8 +381,52 @@ unsafe extern "system" fn wnd_proc(
                 let _ = ud.tx.push(WinEvent::MouseMove(x, y));
                 return 0;
             }
+            WM_SETFOCUS => {
+                let _ = ud.tx.push(WinEvent::Focus(true));
+                return 0;
+            }
+            WM_KILLFOCUS => {
+                let _ = ud.tx.push(WinEvent::Focus(false));
+                return 0;
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let mut mods = unsafe { win32_mods() };
+                if msg == WM_SYSKEYDOWN {
+                    mods.alt = true;
+                }
+                let _ = ud.tx.push(WinEvent::Mods(mods));
+                if let Some(key) = map_vk(wparam) {
+                    let _ = ud.tx.push(WinEvent::KeyPress(key, mods));
+                    return 0;
+                }
+                // Forward unbound keys (especially VK_SPACE) straight to host DAW parent.
+                if !matches!(wparam, 0x10 | 0x11 | 0x12) {
+                    let parent = unsafe { GetParent(hwnd) };
+                    if !parent.is_null() {
+                        unsafe { PostMessageW(parent, msg, wparam, lparam) };
+                    }
+                }
+                return 0;
+            }
+            WM_KEYUP | WM_SYSKEYUP => {
+                let mut mods = unsafe { win32_mods() };
+                if wparam == VK_MENU as usize {
+                    mods.alt = false;
+                }
+                let _ = ud.tx.push(WinEvent::Mods(mods));
+                if map_vk(wparam).is_none() && !matches!(wparam, 0x10 | 0x11 | 0x12) {
+                    let parent = unsafe { GetParent(hwnd) };
+                    if !parent.is_null() {
+                        unsafe { PostMessageW(parent, msg, wparam, lparam) };
+                    }
+                }
+                return 0;
+            }
             WM_LBUTTONDOWN => {
-                unsafe { SetCapture(hwnd) };
+                unsafe {
+                    SetCapture(hwnd);
+                    SetFocus(hwnd);
+                }
                 let (x, y) = lparam_xy(lparam);
                 let _ = ud.tx.push(WinEvent::Button { btn: 1, down: true, x, y });
                 return 0;
@@ -343,6 +486,7 @@ pub struct Win32Editor {
     logical_h: u32,
     /// Host DPI content scale factor delivered via `set_scale_factor()`.
     scale: f64,
+    host_scale_bits: Arc<AtomicU32>,
     /// Physical child HWND pixel size shared with the render thread.
     phys_w: Arc<AtomicU32>,
     phys_h: Arc<AtomicU32>,
@@ -365,6 +509,7 @@ impl Win32Editor {
             logical_w: 920,
             logical_h: 520,
             scale: 1.0,
+            host_scale_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             phys_w: Arc::new(AtomicU32::new(920)),
             phys_h: Arc::new(AtomicU32::new(520)),
             stop: Arc::new(AtomicBool::new(false)),
@@ -439,6 +584,8 @@ impl Editor for Win32Editor {
     fn set_scale_factor(&mut self, factor: f64) {
         if factor.is_finite() && factor > 0.0 {
             self.scale = factor.clamp(0.5, 4.0);
+            self.host_scale_bits
+                .store((self.scale as f32).to_bits(), Ordering::Relaxed);
             self.sync_child_to_parent();
         }
     }
@@ -519,6 +666,7 @@ impl Editor for Win32Editor {
         let stop_t = Arc::clone(&stop);
         let width_t = Arc::clone(&self.phys_w);
         let height_t = Arc::clone(&self.phys_h);
+        let scale_t = Arc::clone(&self.host_scale_bits);
         let hub = self.hub.clone();
         let parent_raw = parent_hwnd as usize;
         let hwnd_raw = hwnd as usize;
@@ -532,6 +680,7 @@ impl Editor for Win32Editor {
                     hwnd_raw as HWND,
                     width_t,
                     height_t,
+                    scale_t,
                     stop_t,
                     ev_rx,
                     hub,
@@ -709,6 +858,7 @@ fn run_win32_loop(
     hwnd: HWND,
     shared_w: Arc<AtomicU32>,
     shared_h: Arc<AtomicU32>,
+    host_scale_bits: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     mut ev_rx: Consumer<WinEvent>,
     hub: Option<Arc<SharedHub>>,
@@ -722,11 +872,14 @@ fn run_win32_loop(
     }
 
     let mut view = AnalyzerView::new();
+    let user_prefs = view.export_user_prefs();
     if let Some(hub) = &hub {
         if let Ok(st) = hub.ui_state.lock() {
             view.apply_state(*st);
         }
     }
+    // Global VIEW-tab user preferences always override per-session DAW state.
+    view.apply_user_prefs(user_prefs);
     let mut gpu = Gpu::new();
     view.init(&mut gpu);
 
@@ -739,6 +892,7 @@ fn run_win32_loop(
     };
 
     let mut draw = Draw::new(w as f32, h as f32);
+    let mut phys_mouse = Vec2::new(0.0, 0.0);
     let mut last_history_len = 0usize;
     let mut last_take_epoch = hub
         .as_ref()
@@ -798,9 +952,9 @@ fn run_win32_loop(
         // 1. Drain Win32 input/resize events from lock-free SPSC queue
         while let Some(ev) = ev_rx.pop() {
             match ev {
-                WinEvent::MouseMove(x, y) => draw.input.mouse = Vec2::new(x, y),
+                WinEvent::MouseMove(x, y) => phys_mouse = Vec2::new(x, y),
                 WinEvent::Button { btn, down, x, y } => {
-                    draw.input.mouse = Vec2::new(x, y);
+                    phys_mouse = Vec2::new(x, y);
                     match btn {
                         1 => {
                             if down {
@@ -822,6 +976,19 @@ fn run_win32_loop(
                     }
                 }
                 WinEvent::Wheel(delta) => draw.input.wheel += delta,
+                WinEvent::KeyPress(key, mods) => {
+                    draw.input.modifiers = mods;
+                    draw.input.push_key(key, mods);
+                }
+                WinEvent::Mods(mods) => {
+                    draw.input.modifiers = mods;
+                }
+                WinEvent::Focus(focused) => {
+                    draw.input.window_focused = focused;
+                    if !focused {
+                        draw.input.modifiers = Modifiers::NONE;
+                    }
+                }
                 WinEvent::Resize(nw, nh) => {
                     let nw = nw.max(1);
                     let nh = nh.max(1);
@@ -950,7 +1117,10 @@ fn run_win32_loop(
         }
 
         // 3. Render frame on GPU (OpenGL 3.3 Core WGL) or GDI fallback
-        draw.begin_frame(w as f32, h as f32);
+        let host_scale = f32::from_bits(host_scale_bits.load(Ordering::Relaxed)).clamp(0.5, 4.0);
+        let eff_scale = view.effective_ui_scale(w, h, host_scale);
+        draw.input.mouse = Vec2::new(phys_mouse.x / eff_scale, phys_mouse.y / eff_scale);
+        draw.begin_frame_scaled(w, h, eff_scale);
         view.frame(&mut draw);
         draw.input.end_frame();
         if let Some(hub) = &hub {

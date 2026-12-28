@@ -18,7 +18,140 @@ pub enum Palette {
     Mono,
 }
 
+/// High-contrast, 8-bit isomorphic console UI theme derived from a [`Palette`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Theme {
+    /// Deep main window background.
+    pub bg: Color,
+    /// Top bar / toolbar console deck background.
+    pub bar_bg: Color,
+    /// Timeline lane / plot inset surface.
+    pub lane_bg: Color,
+    /// Popover / modal console surface.
+    pub panel_bg: Color,
+    /// Crisp 1px divider hairline.
+    pub hairline: Color,
+    /// Default widget border.
+    pub border: Color,
+    /// Isometric console top-left highlight bevel.
+    pub bevel_hi: Color,
+    /// Isometric console bottom-right shadow bevel.
+    pub bevel_lo: Color,
+    /// Default button fill.
+    pub btn_bg: Color,
+    /// Hovered button fill.
+    pub btn_hover: Color,
+    /// Inactive tab fill.
+    pub tab_bg: Color,
+    /// Active tab fill.
+    pub tab_active_bg: Color,
+    /// Primary palette-matched high-contrast accent.
+    pub accent: Color,
+    /// High-contrast primary console text.
+    pub text: Color,
+    /// Secondary muted console text.
+    pub muted: Color,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Palette::default().theme()
+    }
+}
+
 impl Palette {
+    /// Derive an extreme high-contrast, very dark, low-chroma 8-bit console [`Theme`] from this palette.
+    #[inline]
+    pub const fn theme(self) -> Theme {
+        match self {
+            Self::Inferno => Theme {
+                bg: Color::rgb(4, 3, 5),
+                bar_bg: Color::rgb(8, 7, 10),
+                lane_bg: Color::rgb(5, 4, 6),
+                panel_bg: Color::rgba(9, 8, 11, 252),
+                hairline: Color::rgb(26, 23, 28),
+                border: Color::rgb(38, 34, 40),
+                bevel_hi: Color::rgb(56, 48, 54),
+                bevel_lo: Color::rgb(2, 2, 3),
+                btn_bg: Color::rgb(16, 14, 18),
+                btn_hover: Color::rgb(30, 24, 28),
+                tab_bg: Color::rgb(10, 9, 12),
+                tab_active_bg: Color::rgb(40, 24, 10),
+                accent: Color::rgb(255, 182, 46),
+                text: Color::rgb(252, 250, 246),
+                muted: Color::rgb(162, 156, 160),
+            },
+            Self::Cyan => Theme {
+                bg: Color::rgb(3, 4, 6),
+                bar_bg: Color::rgb(7, 9, 12),
+                lane_bg: Color::rgb(4, 5, 7),
+                panel_bg: Color::rgba(8, 10, 14, 252),
+                hairline: Color::rgb(20, 26, 32),
+                border: Color::rgb(32, 40, 48),
+                bevel_hi: Color::rgb(48, 60, 70),
+                bevel_lo: Color::rgb(2, 2, 3),
+                btn_bg: Color::rgb(13, 17, 22),
+                btn_hover: Color::rgb(22, 30, 40),
+                tab_bg: Color::rgb(9, 11, 15),
+                tab_active_bg: Color::rgb(10, 36, 48),
+                accent: Color::rgb(64, 224, 255),
+                text: Color::rgb(246, 252, 255),
+                muted: Color::rgb(152, 166, 176),
+            },
+            Self::Viridis => Theme {
+                bg: Color::rgb(3, 5, 4),
+                bar_bg: Color::rgb(7, 10, 9),
+                lane_bg: Color::rgb(4, 6, 5),
+                panel_bg: Color::rgba(8, 11, 10, 252),
+                hairline: Color::rgb(20, 28, 25),
+                border: Color::rgb(32, 42, 38),
+                bevel_hi: Color::rgb(48, 62, 56),
+                bevel_lo: Color::rgb(2, 3, 2),
+                btn_bg: Color::rgb(13, 18, 16),
+                btn_hover: Color::rgb(22, 32, 28),
+                tab_bg: Color::rgb(9, 12, 11),
+                tab_active_bg: Color::rgb(14, 40, 26),
+                accent: Color::rgb(110, 240, 146),
+                text: Color::rgb(248, 253, 249),
+                muted: Color::rgb(154, 170, 160),
+            },
+            Self::Plasma => Theme {
+                bg: Color::rgb(4, 3, 6),
+                bar_bg: Color::rgb(9, 7, 12),
+                lane_bg: Color::rgb(5, 4, 7),
+                panel_bg: Color::rgba(10, 8, 13, 252),
+                hairline: Color::rgb(28, 22, 32),
+                border: Color::rgb(40, 32, 46),
+                bevel_hi: Color::rgb(58, 48, 66),
+                bevel_lo: Color::rgb(2, 2, 3),
+                btn_bg: Color::rgb(17, 13, 20),
+                btn_hover: Color::rgb(32, 22, 36),
+                tab_bg: Color::rgb(11, 9, 13),
+                tab_active_bg: Color::rgb(46, 16, 36),
+                accent: Color::rgb(255, 118, 198),
+                text: Color::rgb(253, 248, 252),
+                muted: Color::rgb(164, 154, 168),
+            },
+            Self::Mono => Theme {
+                bg: Color::rgb(3, 3, 4),
+                bar_bg: Color::rgb(8, 8, 10),
+                lane_bg: Color::rgb(4, 4, 5),
+                panel_bg: Color::rgba(9, 9, 11, 252),
+                hairline: Color::rgb(24, 26, 30),
+                border: Color::rgb(38, 40, 46),
+                bevel_hi: Color::rgb(58, 60, 66),
+                bevel_lo: Color::rgb(2, 2, 2),
+                btn_bg: Color::rgb(15, 16, 18),
+                btn_hover: Color::rgb(28, 30, 34),
+                tab_bg: Color::rgb(10, 10, 12),
+                tab_active_bg: Color::rgb(36, 38, 44),
+                accent: Color::rgb(255, 255, 255),
+                text: Color::rgb(255, 255, 255),
+                muted: Color::rgb(160, 164, 170),
+            },
+        }
+    }
+
     /// Short display label.
     #[inline]
     pub const fn label(self) -> &'static str {

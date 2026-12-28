@@ -18,9 +18,9 @@ pub mod png;
 pub mod software;
 
 pub use api::{
-    App, Camera3D, Color, Draw, DrawCmd, Gpu, HeightfieldDesc, HeightfieldId, InputState,
-    MouseButton, Rect, RingTexDesc, RingTexFormat, RingTexId, Vec2,
+    App, Camera3D, Color, Draw, DrawCmd, Gpu, HeightfieldDesc, HeightfieldId, InputState, Key,
+    Modifiers, MouseButton, Rect, RingTexDesc, RingTexFormat, RingTexId, Vec2,
 };
-pub use colormap::Palette;
+pub use colormap::{Palette, Theme};
 pub use gl::GlBackend;
 pub use software::SoftwareBackend;

@@ -123,8 +123,172 @@ pub enum MouseButton {
     Middle,
 }
 
+/// Platform-agnostic keyboard key identifier.
+///
+/// `Space` is intentionally omitted so it can never be bound by the plugin
+/// and is always forwarded to the host DAW for transport Play/Stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    /// Letter `A`.
+    A,
+    /// Letter `B`.
+    B,
+    /// Letter `C`.
+    C,
+    /// Letter `D`.
+    D,
+    /// Letter `E`.
+    E,
+    /// Letter `F`.
+    F,
+    /// Letter `G`.
+    G,
+    /// Letter `H`.
+    H,
+    /// Letter `I`.
+    I,
+    /// Letter `J`.
+    J,
+    /// Letter `K`.
+    K,
+    /// Letter `L`.
+    L,
+    /// Letter `M`.
+    M,
+    /// Letter `N`.
+    N,
+    /// Letter `O`.
+    O,
+    /// Letter `P`.
+    P,
+    /// Letter `Q`.
+    Q,
+    /// Letter `R`.
+    R,
+    /// Letter `S`.
+    S,
+    /// Letter `T`.
+    T,
+    /// Letter `U`.
+    U,
+    /// Letter `V`.
+    V,
+    /// Letter `W`.
+    W,
+    /// Letter `X`.
+    X,
+    /// Letter `Y`.
+    Y,
+    /// Letter `Z`.
+    Z,
+    /// Digit `0`.
+    Num0,
+    /// Digit `1`.
+    Num1,
+    /// Digit `2`.
+    Num2,
+    /// Digit `3`.
+    Num3,
+    /// Digit `4`.
+    Num4,
+    /// Digit `5`.
+    Num5,
+    /// Digit `6`.
+    Num6,
+    /// Digit `7`.
+    Num7,
+    /// Digit `8`.
+    Num8,
+    /// Digit `9`.
+    Num9,
+    /// Function key `F1`.
+    F1,
+    /// Function key `F2`.
+    F2,
+    /// Function key `F3`.
+    F3,
+    /// Function key `F4`.
+    F4,
+    /// Function key `F5`.
+    F5,
+    /// Function key `F6`.
+    F6,
+    /// Function key `F7`.
+    F7,
+    /// Function key `F8`.
+    F8,
+    /// Function key `F9`.
+    F9,
+    /// Function key `F10`.
+    F10,
+    /// Function key `F11`.
+    F11,
+    /// Function key `F12`.
+    F12,
+    /// `Escape`.
+    Escape,
+    /// `Tab`.
+    Tab,
+    /// `Enter` / `Return`.
+    Enter,
+    /// `-` / `_`.
+    Minus,
+    /// `=` / `+`.
+    Equal,
+    /// `[` / `{`.
+    BracketLeft,
+    /// `]` / `}`.
+    BracketRight,
+    /// `,` / `<`.
+    Comma,
+    /// `/` / `?`.
+    Slash,
+    /// Left arrow.
+    Left,
+    /// Right arrow.
+    Right,
+    /// Up arrow.
+    Up,
+    /// Down arrow.
+    Down,
+    /// `Home`.
+    Home,
+    /// `End`.
+    End,
+    /// `PageUp`.
+    PageUp,
+    /// `PageDown`.
+    PageDown,
+}
+
+/// Active keyboard modifier flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub struct Modifiers {
+    /// Shift key held.
+    pub shift: bool,
+    /// Ctrl key held.
+    pub ctrl: bool,
+    /// Alt key held.
+    pub alt: bool,
+}
+
+impl Modifiers {
+    /// No modifiers held.
+    pub const NONE: Self = Self {
+        shift: false,
+        ctrl: false,
+        alt: false,
+    };
+
+    /// Returns `true` when no modifier keys are held.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        !self.shift && !self.ctrl && !self.alt
+    }
+}
+
 /// Per-frame input snapshot drained from the window message loop.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct InputState {
     /// Current mouse position in logical pixels.
     pub mouse: Vec2,
@@ -144,6 +308,12 @@ pub struct InputState {
     pub right_pressed: bool,
     /// Vertical scroll wheel delta.
     pub wheel: f32,
+    /// Edge-triggered key press events captured this frame.
+    pub keys_pressed: Vec<(Key, Modifiers)>,
+    /// Live held keyboard modifier flags.
+    pub modifiers: Modifiers,
+    /// Whether the plugin editor window currently holds keyboard focus.
+    pub window_focused: bool,
 }
 
 impl InputState {
@@ -151,6 +321,33 @@ impl InputState {
     #[inline]
     pub fn delta(&self) -> Vec2 {
         Vec2::new(self.mouse.x - self.prev_mouse.x, self.mouse.y - self.prev_mouse.y)
+    }
+
+    /// Push a key-press event for the current frame.
+    #[inline]
+    pub fn push_key(&mut self, key: Key, mods: Modifiers) {
+        self.keys_pressed.push((key, mods));
+    }
+
+    /// Returns `true` if `key` was pressed this frame with any modifiers.
+    #[inline]
+    pub fn key_pressed(&self, key: Key) -> bool {
+        self.keys_pressed.iter().any(|(k, _)| *k == key)
+    }
+
+    /// Returns `true` if `key` was pressed this frame with exact modifiers.
+    #[inline]
+    pub fn key_pressed_mod(&self, key: Key, shift: bool, ctrl: bool, alt: bool) -> bool {
+        let target = Modifiers { shift, ctrl, alt };
+        self.keys_pressed
+            .iter()
+            .any(|(k, m)| *k == key && *m == target)
+    }
+
+    /// Returns `true` while `Alt` is held down (used for on-demand keycap hints).
+    #[inline]
+    pub fn is_alt_down(&self) -> bool {
+        self.modifiers.alt
     }
 
     /// Clear edge-triggered flags after a frame.
@@ -161,6 +358,7 @@ impl InputState {
         self.left_released = false;
         self.right_pressed = false;
         self.wheel = 0.0;
+        self.keys_pressed.clear();
     }
 }
 
@@ -449,6 +647,10 @@ pub struct Draw {
     pub width: f32,
     /// Logical height in pixels.
     pub height: f32,
+    /// Effective UI scale factor (`physical_px / logical_px`, default `1.0`).
+    pub ui_scale: f32,
+    /// Active high-contrast console theme derived from the selected [`crate::colormap::Palette`].
+    pub theme: crate::colormap::Theme,
     /// Current frame input state.
     pub input: InputState,
     /// Recorded draw commands for the backend to execute.
@@ -463,6 +665,8 @@ impl Draw {
         Self {
             width,
             height,
+            ui_scale: 1.0,
+            theme: crate::colormap::Theme::default(),
             input: InputState::default(),
             cmds: Vec::with_capacity(256),
             row_uploads: Vec::new(),
@@ -473,8 +677,31 @@ impl Draw {
     pub fn begin_frame(&mut self, width: f32, height: f32) {
         self.width = width;
         self.height = height;
+        self.ui_scale = 1.0;
         self.cmds.clear();
         self.row_uploads.clear();
+    }
+
+    /// Prepare a scaled frame from physical framebuffer dimensions and `ui_scale`.
+    pub fn begin_frame_scaled(&mut self, phys_width: u32, phys_height: u32, ui_scale: f32) {
+        let s = ui_scale.clamp(0.5, 4.0);
+        self.ui_scale = s;
+        self.width = (phys_width as f32 / s).max(1.0);
+        self.height = (phys_height as f32 / s).max(1.0);
+        self.cmds.clear();
+        self.row_uploads.clear();
+    }
+
+    /// Measure the logical width and height `(w, h)` of `text` rendered at `size`.
+    #[inline]
+    pub fn measure_text(&self, text: &str, size: f32) -> (f32, f32) {
+        let scale = self.ui_scale.max(0.5);
+        let phys_h = size * scale;
+        let m = crate::font::Mip::choose(phys_h).meta();
+        let mul = (phys_h / m.height as f32).floor().max(1.0);
+        let cw = (m.width as f32 * mul) / scale;
+        let ch = (m.height as f32 * mul) / scale;
+        ((text.chars().count() as f32) * cw, ch)
     }
 
     /// Upload a new spectrogram row (`u16`) to a ring texture.
@@ -627,22 +854,38 @@ impl Draw {
         }
     }
 
-    /// Simple immediate-mode button. Returns `true` when clicked this frame.
+    /// Simple immediate-mode button with 8-bit beveled console styling. Returns `true` when clicked this frame.
     pub fn button(&mut self, rect: Rect, label: &str) -> bool {
         let hovered = rect.contains(self.input.mouse);
         let clicked = hovered && self.input.left_pressed;
-        let bg = if hovered {
-            Color::rgb(46, 52, 66)
-        } else {
-            Color::rgb(30, 34, 44)
-        };
-        let border = if hovered { Color::CYAN } else { Color::BORDER };
+        let t = self.theme;
+        let bg = if hovered { t.btn_hover } else { t.btn_bg };
+        let border = if hovered { t.accent } else { t.border };
         self.draw_rectangle_rec(rect, bg);
+        // Subtle 1px isometric console bevel (top-left highlight, bottom-right shadow)
+        self.draw_line_ex(
+            Vec2::new(rect.x + 1.0, rect.y + 1.0),
+            Vec2::new(rect.x + rect.w - 1.0, rect.y + 1.0),
+            1.0,
+            if hovered { t.accent.with_alpha(120) } else { t.bevel_hi },
+        );
+        self.draw_line_ex(
+            Vec2::new(rect.x + 1.0, rect.y + 1.0),
+            Vec2::new(rect.x + 1.0, rect.y + rect.h - 1.0),
+            1.0,
+            if hovered { t.accent.with_alpha(90) } else { t.bevel_hi },
+        );
+        self.draw_line_ex(
+            Vec2::new(rect.x + 1.0, rect.y + rect.h - 1.0),
+            Vec2::new(rect.x + rect.w - 1.0, rect.y + rect.h - 1.0),
+            1.0,
+            t.bevel_lo,
+        );
         self.draw_rectangle_lines(rect, 1.0, border);
-        let text_w = (label.len() as f32) * 6.0;
+        let (text_w, text_h) = self.measure_text(label, 10.0);
         let tx = rect.x + (rect.w - text_w).max(4.0) * 0.5;
-        let ty = rect.y + (rect.h - 8.0).max(2.0) * 0.5;
-        self.draw_text(label, tx, ty, 10.0, Color::TEXT);
+        let ty = rect.y + (rect.h - text_h).max(2.0) * 0.5;
+        self.draw_text(label, tx, ty, 10.0, t.text);
         clicked
     }
 
@@ -656,39 +899,70 @@ impl Draw {
         } else {
             0
         };
-        let bg = if hovered {
-            Color::rgb(46, 52, 66)
-        } else {
-            Color::rgb(30, 34, 44)
-        };
-        let border = if hovered { Color::CYAN } else { Color::BORDER };
+        let t = self.theme;
+        let bg = if hovered { t.btn_hover } else { t.btn_bg };
+        let border = if hovered { t.accent } else { t.border };
         self.draw_rectangle_rec(rect, bg);
+        self.draw_line_ex(
+            Vec2::new(rect.x + 1.0, rect.y + 1.0),
+            Vec2::new(rect.x + rect.w - 1.0, rect.y + 1.0),
+            1.0,
+            if hovered { t.accent.with_alpha(120) } else { t.bevel_hi },
+        );
+        self.draw_line_ex(
+            Vec2::new(rect.x + 1.0, rect.y + 1.0),
+            Vec2::new(rect.x + 1.0, rect.y + rect.h - 1.0),
+            1.0,
+            if hovered { t.accent.with_alpha(90) } else { t.bevel_hi },
+        );
+        self.draw_line_ex(
+            Vec2::new(rect.x + 1.0, rect.y + rect.h - 1.0),
+            Vec2::new(rect.x + rect.w - 1.0, rect.y + rect.h - 1.0),
+            1.0,
+            t.bevel_lo,
+        );
         self.draw_rectangle_lines(rect, 1.0, border);
-        let text_w = (label.len() as f32) * 6.0;
+        let (text_w, text_h) = self.measure_text(label, 10.0);
         let tx = rect.x + (rect.w - text_w).max(4.0) * 0.5;
-        let ty = rect.y + (rect.h - 8.0).max(2.0) * 0.5;
-        self.draw_text(label, tx, ty, 10.0, Color::TEXT);
+        let ty = rect.y + (rect.h - text_h).max(2.0) * 0.5;
+        self.draw_text(label, tx, ty, 10.0, t.text);
         dir
     }
 
-    /// Simple immediate-mode tab button. Returns `true` when clicked this frame.
+    /// Simple immediate-mode tab button with 8-bit beveled console styling. Returns `true` when clicked this frame.
     pub fn tab(&mut self, rect: Rect, label: &str, active: bool) -> bool {
         let hovered = rect.contains(self.input.mouse);
         let clicked = hovered && self.input.left_pressed;
+        let t = self.theme;
         let bg = if active {
-            Color::rgb(36, 52, 66)
+            t.tab_active_bg
         } else if hovered {
-            Color::rgb(32, 36, 46)
+            t.btn_hover
         } else {
-            Color::rgb(20, 22, 28)
+            t.tab_bg
         };
-        let border = if active { Color::CYAN } else { Color::BORDER };
-        let fg = if active { Color::CYAN } else { Color::MUTED };
+        let border = if active { t.accent } else if hovered { t.bevel_hi } else { t.border };
+        let fg = if active { t.accent } else if hovered { t.text } else { t.muted };
         self.draw_rectangle_rec(rect, bg);
+        if active {
+            self.draw_line_ex(
+                Vec2::new(rect.x + 1.0, rect.y + 1.0),
+                Vec2::new(rect.x + rect.w - 1.0, rect.y + 1.0),
+                1.0,
+                t.accent.with_alpha(150),
+            );
+        } else {
+            self.draw_line_ex(
+                Vec2::new(rect.x + 1.0, rect.y + 1.0),
+                Vec2::new(rect.x + rect.w - 1.0, rect.y + 1.0),
+                1.0,
+                t.bevel_hi.with_alpha(150),
+            );
+        }
         self.draw_rectangle_lines(rect, 1.0, border);
-        let text_w = (label.len() as f32) * 6.0;
+        let (text_w, text_h) = self.measure_text(label, 10.0);
         let tx = rect.x + (rect.w - text_w).max(4.0) * 0.5;
-        let ty = rect.y + (rect.h - 8.0).max(2.0) * 0.5;
+        let ty = rect.y + (rect.h - text_h).max(2.0) * 0.5;
         self.draw_text(label, tx, ty, 10.0, fg);
         clicked
     }

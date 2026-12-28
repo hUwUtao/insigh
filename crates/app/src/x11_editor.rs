@@ -6,7 +6,7 @@
 
 use crate::ui::AnalyzerView;
 use crate::{SharedHub, WorkerCmd};
-use insigh_gfx::{App, Draw, GlBackend, Gpu, SoftwareBackend, Vec2};
+use insigh_gfx::{App, Draw, GlBackend, Gpu, Key, Modifiers, SoftwareBackend, Vec2};
 use std::ffi::{CString, c_char, c_int, c_uint, c_ulong, c_void};
 use std::ptr;
 use std::sync::Arc;
@@ -34,17 +34,32 @@ const CW_BORDER_PIXEL: c_ulong = 1 << 3;
 const CW_EVENT_MASK: c_ulong = 1 << 11;
 const CW_COLORMAP: c_ulong = 1 << 13;
 
+const KEY_PRESS_MASK: i64 = 1 << 0;
+const KEY_RELEASE_MASK: i64 = 1 << 1;
 const EXPOSURE_MASK: i64 = 1 << 15;
 const BUTTON_PRESS_MASK: i64 = 1 << 2;
 const BUTTON_RELEASE_MASK: i64 = 1 << 3;
 const POINTER_MOTION_MASK: i64 = 1 << 6;
 const STRUCTURE_NOTIFY_MASK: i64 = 1 << 17;
+const FOCUS_CHANGE_MASK: i64 = 1 << 21;
 
+const KEY_PRESS: c_int = 2;
+const KEY_RELEASE: c_int = 3;
 const BUTTON_PRESS: c_int = 4;
 const BUTTON_RELEASE: c_int = 5;
 const MOTION_NOTIFY: c_int = 6;
+const FOCUS_IN: c_int = 9;
+const FOCUS_OUT: c_int = 10;
 const EXPOSE: c_int = 12;
 const CONFIGURE_NOTIFY: c_int = 22;
+
+const SHIFT_MASK: c_uint = 1 << 0;
+const CONTROL_MASK: c_uint = 1 << 2;
+const MOD1_MASK: c_uint = 1 << 3;
+const REVERT_TO_PARENT: c_int = 2;
+const CURRENT_TIME: c_ulong = 0;
+
+type KeySym = c_ulong;
 
 const GLX_X_RENDERABLE: c_int = 0x8012;
 const GLX_DRAWABLE_TYPE: c_int = 0x8010;
@@ -102,6 +117,25 @@ struct XSetWindowAttributes {
 struct XEvent {
     type_: c_int,
     pad: [i64; 24],
+}
+
+#[repr(C)]
+struct XKeyEvent {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    window: Window,
+    root: Window,
+    subwindow: Window,
+    time: c_ulong,
+    x: c_int,
+    y: c_int,
+    x_root: c_int,
+    y_root: c_int,
+    state: c_uint,
+    keycode: c_uint,
+    same_screen: c_int,
 }
 
 #[repr(C)]
@@ -255,6 +289,117 @@ unsafe extern "C" {
     ) -> c_int;
     fn XFlush(display: *mut Display) -> c_int;
     fn XFree(data: *mut c_void) -> c_int;
+    fn XLookupKeysym(key_event: *mut XKeyEvent, index: c_int) -> KeySym;
+    fn XSetInputFocus(
+        display: *mut Display,
+        focus: Window,
+        revert_to: c_int,
+        time: c_ulong,
+    ) -> c_int;
+    fn XSendEvent(
+        display: *mut Display,
+        w: Window,
+        propagate: c_int,
+        event_mask: i64,
+        event_send: *mut XEvent,
+    ) -> c_int;
+}
+
+/// Map an X11 `KeySym` to an [`insigh_gfx::Key`].
+/// `XK_space` (`0x20`) intentionally returns `None` so Space always passes through to the DAW.
+fn map_x11_keysym(sym: KeySym) -> Option<Key> {
+    match sym {
+        0x61 | 0x41 => Some(Key::A),
+        0x62 | 0x42 => Some(Key::B),
+        0x63 | 0x43 => Some(Key::C),
+        0x64 | 0x44 => Some(Key::D),
+        0x65 | 0x45 => Some(Key::E),
+        0x66 | 0x46 => Some(Key::F),
+        0x67 | 0x47 => Some(Key::G),
+        0x68 | 0x48 => Some(Key::H),
+        0x69 | 0x49 => Some(Key::I),
+        0x6A | 0x4A => Some(Key::J),
+        0x6B | 0x4B => Some(Key::K),
+        0x6C | 0x4C => Some(Key::L),
+        0x6D | 0x4D => Some(Key::M),
+        0x6E | 0x4E => Some(Key::N),
+        0x6F | 0x4F => Some(Key::O),
+        0x70 | 0x50 => Some(Key::P),
+        0x71 | 0x51 => Some(Key::Q),
+        0x72 | 0x52 => Some(Key::R),
+        0x73 | 0x53 => Some(Key::S),
+        0x74 | 0x54 => Some(Key::T),
+        0x75 | 0x55 => Some(Key::U),
+        0x76 | 0x56 => Some(Key::V),
+        0x77 | 0x57 => Some(Key::W),
+        0x78 | 0x58 => Some(Key::X),
+        0x79 | 0x59 => Some(Key::Y),
+        0x7A | 0x5A => Some(Key::Z),
+        0x30 => Some(Key::Num0),
+        0x31 => Some(Key::Num1),
+        0x32 => Some(Key::Num2),
+        0x33 => Some(Key::Num3),
+        0x34 => Some(Key::Num4),
+        0x35 => Some(Key::Num5),
+        0x36 => Some(Key::Num6),
+        0x37 => Some(Key::Num7),
+        0x38 => Some(Key::Num8),
+        0x39 => Some(Key::Num9),
+        0xFFBE => Some(Key::F1),
+        0xFFBF => Some(Key::F2),
+        0xFFC0 => Some(Key::F3),
+        0xFFC1 => Some(Key::F4),
+        0xFFC2 => Some(Key::F5),
+        0xFFC3 => Some(Key::F6),
+        0xFFC4 => Some(Key::F7),
+        0xFFC5 => Some(Key::F8),
+        0xFFC6 => Some(Key::F9),
+        0xFFC7 => Some(Key::F10),
+        0xFFC8 => Some(Key::F11),
+        0xFFC9 => Some(Key::F12),
+        0xFF1B => Some(Key::Escape),
+        0xFF09 | 0xFE20 => Some(Key::Tab),
+        0xFF0D => Some(Key::Enter),
+        0x2D => Some(Key::Minus),
+        0x3D | 0x2B => Some(Key::Equal),
+        0x5B => Some(Key::BracketLeft),
+        0x5D => Some(Key::BracketRight),
+        0x2C => Some(Key::Comma),
+        0x2F | 0x3F => Some(Key::Slash),
+        0xFF51 => Some(Key::Left),
+        0xFF52 => Some(Key::Up),
+        0xFF53 => Some(Key::Right),
+        0xFF54 => Some(Key::Down),
+        0xFF50 => Some(Key::Home),
+        0xFF57 => Some(Key::End),
+        0xFF55 => Some(Key::PageUp),
+        0xFF56 => Some(Key::PageDown),
+        _ => None,
+    }
+}
+
+#[inline]
+fn x11_mods(state: c_uint) -> Modifiers {
+    Modifiers {
+        shift: (state & SHIFT_MASK) != 0,
+        ctrl: (state & CONTROL_MASK) != 0,
+        alt: (state & MOD1_MASK) != 0,
+    }
+}
+
+#[inline]
+fn is_x11_alt_sym(sym: KeySym) -> bool {
+    matches!(sym, 0xFFE9 | 0xFFEA) // Alt_L / Alt_R
+}
+
+#[inline]
+fn is_x11_shift_sym(sym: KeySym) -> bool {
+    matches!(sym, 0xFFE1 | 0xFFE2) // Shift_L / Shift_R
+}
+
+#[inline]
+fn is_x11_ctrl_sym(sym: KeySym) -> bool {
+    matches!(sym, 0xFFE3 | 0xFFE4) // Control_L / Control_R
 }
 
 #[link(name = "GL")]
@@ -294,6 +439,7 @@ pub struct X11Editor {
     logical_w: u32,
     logical_h: u32,
     scale: f64,
+    host_scale_bits: Arc<AtomicU32>,
     width: Arc<AtomicU32>,
     height: Arc<AtomicU32>,
     resize_dirty: Arc<AtomicBool>,
@@ -312,6 +458,7 @@ impl X11Editor {
             logical_w: 920,
             logical_h: 520,
             scale: 1.0,
+            host_scale_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             width: Arc::new(AtomicU32::new(920)),
             height: Arc::new(AtomicU32::new(520)),
             resize_dirty: Arc::new(AtomicBool::new(false)),
@@ -344,6 +491,8 @@ impl Editor for X11Editor {
     fn set_scale_factor(&mut self, factor: f64) {
         if factor.is_finite() && factor > 0.0 {
             self.scale = factor.clamp(0.5, 4.0);
+            self.host_scale_bits
+                .store((self.scale as f32).to_bits(), Ordering::Relaxed);
             let pw = ((self.logical_w as f64) * self.scale).round().max(1.0) as u32;
             let ph = ((self.logical_h as f64) * self.scale).round().max(1.0) as u32;
             self.width.store(pw, Ordering::Relaxed);
@@ -381,6 +530,7 @@ impl Editor for X11Editor {
         let stop_t = Arc::clone(&stop);
         let width_t = Arc::clone(&self.width);
         let height_t = Arc::clone(&self.height);
+        let scale_t = Arc::clone(&self.host_scale_bits);
         let resize_t = Arc::clone(&self.resize_dirty);
         let hub = self.hub.clone();
 
@@ -388,7 +538,7 @@ impl Editor for X11Editor {
         self.thread = thread::Builder::new()
             .name("insigh-x11-gl".into())
             .spawn(move || {
-                run_x11_loop(parent_win, width_t, height_t, resize_t, stop_t, hub);
+                run_x11_loop(parent_win, width_t, height_t, scale_t, resize_t, stop_t, hub);
             })
             .ok();
     }
@@ -478,11 +628,14 @@ unsafe fn try_init_glx(
         backing_planes: 0,
         backing_pixel: 0,
         save_under: 0,
-        event_mask: EXPOSURE_MASK
+        event_mask: KEY_PRESS_MASK
+            | KEY_RELEASE_MASK
+            | EXPOSURE_MASK
             | BUTTON_PRESS_MASK
             | BUTTON_RELEASE_MASK
             | POINTER_MOTION_MASK
-            | STRUCTURE_NOTIFY_MASK,
+            | STRUCTURE_NOTIFY_MASK
+            | FOCUS_CHANGE_MASK,
         do_not_propagate_mask: 0,
         override_redirect: 0,
         colormap,
@@ -604,6 +757,7 @@ fn run_x11_loop(
     parent_win: Window,
     shared_w: Arc<AtomicU32>,
     shared_h: Arc<AtomicU32>,
+    host_scale_bits: Arc<AtomicU32>,
     resize_dirty: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     hub: Option<Arc<SharedHub>>,
@@ -632,11 +786,14 @@ fn run_x11_loop(
     }
 
     let mut view = AnalyzerView::new();
+    let user_prefs = view.export_user_prefs();
     if let Some(hub) = &hub {
         if let Ok(st) = hub.ui_state.lock() {
             view.apply_state(*st);
         }
     }
+    // Global VIEW-tab user preferences always override per-session DAW state.
+    view.apply_user_prefs(user_prefs);
     let mut gpu = Gpu::new();
     view.init(&mut gpu);
 
@@ -652,11 +809,14 @@ fn run_x11_loop(
                 XSelectInput(
                     display,
                     win,
-                    EXPOSURE_MASK
+                    KEY_PRESS_MASK
+                        | KEY_RELEASE_MASK
+                        | EXPOSURE_MASK
                         | BUTTON_PRESS_MASK
                         | BUTTON_RELEASE_MASK
                         | POINTER_MOTION_MASK
-                        | STRUCTURE_NOTIFY_MASK,
+                        | STRUCTURE_NOTIFY_MASK
+                        | FOCUS_CHANGE_MASK,
                 );
                 XMapWindow(display, win);
                 let gc = XCreateGC(display, win, 0, ptr::null_mut());
@@ -677,6 +837,7 @@ fn run_x11_loop(
     };
 
     let mut draw = Draw::new(w as f32, h as f32);
+    let mut phys_mouse = Vec2::new(0.0, 0.0);
     let mut last_history_len = 0usize;
     let mut last_take_epoch = hub
         .as_ref()
@@ -745,11 +906,70 @@ fn run_x11_loop(
                 match ev.type_ {
                     MOTION_NOTIFY => {
                         let m = &*(&ev as *const XEvent as *const XMotionEvent);
-                        draw.input.mouse = Vec2::new(m.x as f32, m.y as f32);
+                        phys_mouse = Vec2::new(m.x as f32, m.y as f32);
+                    }
+                    FOCUS_IN => {
+                        draw.input.window_focused = true;
+                    }
+                    FOCUS_OUT => {
+                        draw.input.window_focused = false;
+                        draw.input.modifiers = Modifiers::NONE;
+                    }
+                    KEY_PRESS => {
+                        let k = &mut *(&mut ev as *mut XEvent as *mut XKeyEvent);
+                        let sym = XLookupKeysym(k, 0);
+                        let mut mods = x11_mods(k.state);
+                        if is_x11_alt_sym(sym) {
+                            mods.alt = true;
+                        }
+                        if is_x11_shift_sym(sym) {
+                            mods.shift = true;
+                        }
+                        if is_x11_ctrl_sym(sym) {
+                            mods.ctrl = true;
+                        }
+                        draw.input.modifiers = mods;
+                        if let Some(key) = map_x11_keysym(sym) {
+                            draw.input.push_key(key, mods);
+                        } else if !is_x11_alt_sym(sym)
+                            && !is_x11_shift_sym(sym)
+                            && !is_x11_ctrl_sym(sym)
+                        {
+                            // Forward unbound keys (especially Spacebar) to host DAW window.
+                            k.window = parent_win;
+                            XSendEvent(display, parent_win, 1, KEY_PRESS_MASK, &mut ev);
+                            XFlush(display);
+                        }
+                    }
+                    KEY_RELEASE => {
+                        let k = &mut *(&mut ev as *mut XEvent as *mut XKeyEvent);
+                        let sym = XLookupKeysym(k, 0);
+                        let mut mods = x11_mods(k.state);
+                        if is_x11_alt_sym(sym) {
+                            mods.alt = false;
+                        }
+                        if is_x11_shift_sym(sym) {
+                            mods.shift = false;
+                        }
+                        if is_x11_ctrl_sym(sym) {
+                            mods.ctrl = false;
+                        }
+                        draw.input.modifiers = mods;
+                        if map_x11_keysym(sym).is_none()
+                            && !is_x11_alt_sym(sym)
+                            && !is_x11_shift_sym(sym)
+                            && !is_x11_ctrl_sym(sym)
+                        {
+                            k.window = parent_win;
+                            XSendEvent(display, parent_win, 1, KEY_RELEASE_MASK, &mut ev);
+                            XFlush(display);
+                        }
                     }
                     BUTTON_PRESS => {
                         let b = &*(&ev as *const XEvent as *const XButtonEvent);
-                        draw.input.mouse = Vec2::new(b.x as f32, b.y as f32);
+                        phys_mouse = Vec2::new(b.x as f32, b.y as f32);
+                        XSetInputFocus(display, window, REVERT_TO_PARENT, CURRENT_TIME);
+                        draw.input.window_focused = true;
                         match b.button {
                             1 => {
                                 draw.input.left_down = true;
@@ -767,7 +987,7 @@ fn run_x11_loop(
                     }
                     BUTTON_RELEASE => {
                         let b = &*(&ev as *const XEvent as *const XButtonEvent);
-                        draw.input.mouse = Vec2::new(b.x as f32, b.y as f32);
+                        phys_mouse = Vec2::new(b.x as f32, b.y as f32);
                         match b.button {
                             1 => {
                                 draw.input.left_down = false;
@@ -914,7 +1134,10 @@ fn run_x11_loop(
         }
 
         // 4. Record frame & render on GPU (OpenGL 3.3) or fallback CPU
-        draw.begin_frame(w as f32, h as f32);
+        let host_scale = f32::from_bits(host_scale_bits.load(Ordering::Relaxed)).clamp(0.5, 4.0);
+        let eff_scale = view.effective_ui_scale(w, h, host_scale);
+        draw.input.mouse = Vec2::new(phys_mouse.x / eff_scale, phys_mouse.y / eff_scale);
+        draw.begin_frame_scaled(w, h, eff_scale);
         view.frame(&mut draw);
         draw.input.end_frame();
         if let Some(hub) = &hub {

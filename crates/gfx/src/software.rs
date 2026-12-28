@@ -6,7 +6,7 @@ use crate::api::{
     Camera3D, Color, Draw, DrawCmd, Gpu, HeightfieldDesc, Rect, RingTexId, Vec2,
 };
 use crate::colormap::Palette;
-use crate::font::glyph_5x7;
+use crate::font::{Mip, lookup, pixel_lit};
 
 struct RingTex {
     width: usize,
@@ -126,31 +126,37 @@ impl SoftwareBackend {
 
     /// Execute all queued uploads and draw commands from `draw`.
     pub fn render(&mut self, draw: &Draw) {
+        let sx = self.width as f32 / draw.width.max(1.0);
+        let sy = self.height as f32 / draw.height.max(1.0);
+        let s = draw.ui_scale.max(0.5);
+        let scale_rect = |r: Rect| Rect::new(r.x * sx, r.y * sy, r.w * sx, r.h * sy);
+        let scale_pt = |p: Vec2| Vec2::new(p.x * sx, p.y * sy);
         for (id, row) in &draw.row_uploads {
             self.push_row(*id, row);
         }
         for cmd in &draw.cmds {
             match cmd {
                 DrawCmd::Clear(c) => self.clear(*c),
-                DrawCmd::FillRect { rect, color } => self.fill_rect(*rect, *color),
+                DrawCmd::FillRect { rect, color } => self.fill_rect(scale_rect(*rect), *color),
                 DrawCmd::StrokeRect {
                     rect,
                     thickness,
                     color,
-                } => self.stroke_rect(*rect, *thickness, *color),
+                } => self.stroke_rect(scale_rect(*rect), (*thickness * s).max(1.0), *color),
                 DrawCmd::Line {
                     a,
                     b,
                     thickness,
                     color,
-                } => self.draw_line_aa(*a, *b, *thickness, *color),
+                } => self.draw_line_aa(scale_pt(*a), scale_pt(*b), (*thickness * s).max(1.0), *color),
                 DrawCmd::LineStrip {
                     points,
                     thickness,
                     color,
                 } => {
+                    let th = (*thickness * s).max(1.0);
                     for w in points.windows(2) {
-                        self.draw_line_aa(w[0], w[1], *thickness, *color);
+                        self.draw_line_aa(scale_pt(w[0]), scale_pt(w[1]), th, *color);
                     }
                 }
                 DrawCmd::FilledCurve {
@@ -158,31 +164,37 @@ impl SoftwareBackend {
                     baseline_y,
                     top_color,
                     bottom_color,
-                } => self.draw_filled_curve(points, *baseline_y, *top_color, *bottom_color),
+                } => {
+                    let pts: Vec<Vec2> = points.iter().copied().map(scale_pt).collect();
+                    self.draw_filled_curve(&pts, *baseline_y * sy, *top_color, *bottom_color);
+                }
                 DrawCmd::PaletteCurve {
                     points,
                     values,
                     baseline_y,
                     palette,
-                } => self.draw_palette_curve(points, values, *baseline_y, *palette),
+                } => {
+                    let pts: Vec<Vec2> = points.iter().copied().map(scale_pt).collect();
+                    self.draw_palette_curve(&pts, values, *baseline_y * sy, *palette);
+                }
                 DrawCmd::Text {
                     text,
                     x,
                     y,
                     size,
                     color,
-                } => self.draw_text(text, *x, *y, *size, *color),
+                } => self.draw_text(text, *x * sx, *y * sy, *size * s, *color),
                 DrawCmd::Spectrogram2D { tex, rect, palette } => {
-                    self.draw_spectrogram_2d(*tex, *rect, *palette)
+                    self.draw_spectrogram_2d(*tex, scale_rect(*rect), *palette)
                 }
                 DrawCmd::Heightfield3D { hf, rect, camera } => {
-                    self.draw_heightfield_3d(hf.0, *rect, camera)
+                    self.draw_heightfield_3d(hf.0, scale_rect(*rect), camera)
                 }
                 DrawCmd::VectorPoints {
                     rect,
                     points,
                     color,
-                } => self.draw_vector_points(*rect, points, *color),
+                } => self.draw_vector_points(scale_rect(*rect), points, *color),
             }
         }
     }
@@ -434,27 +446,31 @@ impl SoftwareBackend {
     }
 
     fn draw_text(&mut self, text: &str, x: f32, y: f32, size: f32, color: Color) {
-        let scale = (size / 8.0).round().max(1.0) as i32;
+        let mip = Mip::choose(size);
+        let m = mip.meta();
+        let mul = (size / m.height as f32).floor().max(1.0) as i32;
         let mut cx = x.round() as i32;
         let cy = y.round() as i32;
         for ch in text.chars() {
-            let rows = glyph_5x7(ch);
-            for (ry, &mask) in rows.iter().enumerate() {
-                for rx in 0..5 {
-                    if (mask & (1 << (4 - rx))) != 0 {
-                        for sy in 0..scale {
-                            for sx in 0..scale {
-                                self.blend_px(
-                                    cx + rx * scale + sx,
-                                    cy + ry as i32 * scale + sy,
-                                    color,
-                                );
+            if ch != ' ' {
+                let glyph = lookup(mip, ch);
+                for ry in 0..m.height {
+                    for rx in 0..m.width {
+                        if pixel_lit(glyph, m.row_bytes, rx, ry) {
+                            for sy in 0..mul {
+                                for sx in 0..mul {
+                                    self.blend_px(
+                                        cx + rx as i32 * mul + sx,
+                                        cy + ry as i32 * mul + sy,
+                                        color,
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
-            cx += 6 * scale;
+            cx += m.width as i32 * mul;
         }
     }
 
