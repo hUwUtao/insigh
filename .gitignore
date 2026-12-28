@@ -3,5 +3,6 @@
 /release-assets
 **/*.rs.bk
 *.png
+!docs/images/*.png
 .playwright-mcp/
 Cargo.lock
