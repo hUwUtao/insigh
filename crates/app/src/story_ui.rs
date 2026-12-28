@@ -76,10 +76,13 @@ pub struct StoryViewState {
     pub highlight_span: Option<(f32, f32)>,
     /// Drag-panning state when paused.
     panning: bool,
+    /// Smoothly interpolated live playhead time (eliminates 10 ms vs 60 FPS scroll stutter).
+    display_time_s: f32,
     /// Scratch polyline buffer to avoid per-frame allocations.
     pts_a: Vec<Vec2>,
     pts_b: Vec<Vec2>,
     pts_c: Vec<Vec2>,
+    pts_d: Vec<Vec2>,
 }
 
 impl StoryViewState {
@@ -100,9 +103,11 @@ impl StoryViewState {
             cat_expanded: [true, false, false, false, false],
             highlight_span: None,
             panning: false,
+            display_time_s: 0.0,
             pts_a: Vec::with_capacity(512),
             pts_b: Vec::with_capacity(512),
             pts_c: Vec::with_capacity(512),
+            pts_d: Vec::with_capacity(512),
         }
     }
 
@@ -115,6 +120,7 @@ impl StoryViewState {
             ..LintReport::default()
         };
         self.pan_offset_s = 0.0;
+        self.display_time_s = 0.0;
         self.highlight_span = None;
         self.list_scroll = 0;
         self.version = u64::MAX;
@@ -247,23 +253,31 @@ impl StoryViewState {
             );
         }
 
+        // Smooth continuous scroll clock: irons out 10 ms worker packet vs 60 FPS render cadence.
+        if paused || total_s < self.display_time_s || (total_s - self.display_time_s) > 0.35 {
+            self.display_time_s = total_s;
+        } else {
+            self.display_time_s += (total_s - self.display_time_s) * 0.28;
+        }
+        let scroll_now = self.display_time_s;
+
         // Visible time span [t_start, t_end]:
         // In scrolling windows (15S / 30S / 2M / wheel-zoom), pin NOW to the right edge so audio
         // visibly streams in right-to-left from the very first 10 ms!
         let (t_start, t_end, max_pan) = if let Some(win_s) = self.custom_window_s.or_else(|| self.window.seconds()) {
             let span_s = win_s.max(3.0);
-            let max_p = (total_s - span_s).max(0.0);
+            let max_p = (scroll_now - span_s).max(0.0);
             if !paused {
                 self.pan_offset_s = 0.0;
             } else {
                 self.pan_offset_s = self.pan_offset_s.clamp(0.0, max_p);
             }
-            let te = total_s - self.pan_offset_s;
+            let te = scroll_now - self.pan_offset_s;
             let ts = te - span_s; // may be negative while filling the first window -> right-aligned stream!
             (ts, te, max_p)
         } else {
             self.pan_offset_s = 0.0;
-            (0.0, total_s.max(1.0), 0.0)
+            (0.0, scroll_now.max(1.0), 0.0)
         };
         let t_span = (t_end - t_start).max(0.1);
         let span_s = t_span;
@@ -342,71 +356,110 @@ impl StoryViewState {
         }
         d.draw_line_ex(Vec2::new(r_sec.x, r_sec.y + r_sec.h), Vec2::new(r_sec.x + r_sec.w, r_sec.y + r_sec.h), 1.0, hairline);
 
-        // --- 2. Waveform lane (silky smoothed mirrored envelope + clip/over/click ticks) ---
+        // --- 2. Waveform lane (world-index-aligned dual-layer peak + body ribbon; zero scroll twitch) ---
         d.draw_rectangle_rec(r_wave, lane_bg);
         let wmid = r_wave.y + r_wave.h * 0.5;
         d.draw_line_ex(Vec2::new(r_wave.x, wmid), Vec2::new(r_wave.x + r_wave.w, wmid), 1.0, Color::rgb(24, 28, 36));
         let wave_start = ((t_start.max(0.0) * 100.0).floor() as usize).min(self.waves.len());
         let wave_end = ((t_end.max(0.0) * 100.0).ceil() as usize).min(self.waves.len());
-        let visible_waves = wave_end.saturating_sub(wave_start);
-        if visible_waves >= 2 {
-            let x_left = time_to_x(wave_start as f32 * 0.01);
-            let x_right = time_to_x(wave_end as f32 * 0.01);
-            let span_px = (x_right - x_left).max(1.0);
-            let cols = (span_px as usize / 2).clamp(2, 320);
-            let half_h = r_wave.h * 0.46;
+        if wave_end > wave_start + 1 {
+            // Pick a stable integer bucket stride based ONLY on zoom span & pixel width
+            // (never on visible_waves), then align every bucket to world wave indices `b * stride`.
+            // Result: historical peaks NEVER shift buckets or change height while scrolling!
+            let raw_stride = ((t_span * 100.0) / (r_wave.w / 2.5).max(16.0)).ceil().max(1.0) as usize;
+            const STRIDES: &[usize] = &[1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256];
+            let stride = STRIDES.iter().copied().find(|&s| s >= raw_stride).unwrap_or(raw_stride);
 
-            let mut hi_env = vec![0.0f32; cols];
-            let mut lo_env = vec![0.0f32; cols];
-            for c in 0..cols {
-                let i0 = wave_start + (c * visible_waves) / cols;
-                let i1 = (wave_start + ((c + 1) * visible_waves) / cols).max(i0 + 1).min(wave_end);
-                let mut hi = 0.0f32;
-                let mut lo = 0.0f32;
-                for wp in &self.waves[i0..i1] {
-                    let p_hi = wp.max[0].max(wp.max[1]).clamp(0.0, 1.0);
-                    let p_lo = (-wp.min[0].min(wp.min[1])).clamp(0.0, 1.0);
-                    if p_hi > hi { hi = p_hi; }
-                    if p_lo > lo { lo = p_lo; }
-                }
-                hi_env[c] = hi;
-                lo_env[c] = lo;
-            }
-            // Two-pass 3-tap visual smoothing so envelope glides like a fluid ribbon
-            let mut tmp = vec![0.0f32; cols];
-            for _ in 0..2 {
-                if cols >= 3 {
-                    tmp[0] = hi_env[0];
-                    tmp[cols - 1] = hi_env[cols - 1];
-                    for c in 1..(cols - 1) {
-                        tmp[c] = 0.22 * hi_env[c - 1] + 0.56 * hi_env[c] + 0.22 * hi_env[c + 1];
+            let b_start = (wave_start / stride).saturating_sub(1);
+            let total_buckets = self.waves.len().div_ceil(stride);
+            let b_end = (wave_end.div_ceil(stride) + 1).min(total_buckets);
+            let nb = b_end.saturating_sub(b_start);
+            if nb >= 2 {
+                let half_h = r_wave.h * 0.46;
+                let mut hi_pk = Vec::with_capacity(nb);
+                let mut lo_pk = Vec::with_capacity(nb);
+                let mut hi_bd = Vec::with_capacity(nb);
+                let mut lo_bd = Vec::with_capacity(nb);
+                let mut xs = Vec::with_capacity(nb);
+
+                for b in b_start..b_end {
+                    let i0 = b * stride;
+                    let i1 = ((b + 1) * stride).min(self.waves.len());
+                    if i0 >= i1 {
+                        continue;
                     }
-                    hi_env.copy_from_slice(&tmp);
-
-                    tmp[0] = lo_env[0];
-                    tmp[cols - 1] = lo_env[cols - 1];
-                    for c in 1..(cols - 1) {
-                        tmp[c] = 0.22 * lo_env[c - 1] + 0.56 * lo_env[c] + 0.22 * lo_env[c + 1];
+                    let mut pk_hi = 0.0f32;
+                    let mut pk_lo = 0.0f32;
+                    let mut sum_hi = 0.0f32;
+                    let mut sum_lo = 0.0f32;
+                    let cnt = (i1 - i0) as f32;
+                    for wp in &self.waves[i0..i1] {
+                        let p_hi = wp.max[0].max(wp.max[1]).clamp(0.0, 1.0);
+                        let p_lo = (-wp.min[0].min(wp.min[1])).clamp(0.0, 1.0);
+                        if p_hi > pk_hi { pk_hi = p_hi; }
+                        if p_lo > pk_lo { pk_lo = p_lo; }
+                        sum_hi += p_hi;
+                        sum_lo += p_lo;
                     }
-                    lo_env.copy_from_slice(&tmp);
+                    let t_mid = (i0 as f32 + (i1 - i0) as f32 * 0.5) * 0.01;
+                    xs.push(time_to_x(t_mid));
+                    hi_pk.push(pk_hi);
+                    lo_pk.push(pk_lo);
+                    hi_bd.push((sum_hi / cnt) * 0.88);
+                    lo_bd.push((sum_lo / cnt) * 0.88);
+                }
+
+                // Single world-aligned 3-tap smoothing pass keeps curves organic & 100% scroll-invariant
+                let m = xs.len();
+                if m >= 3 {
+                    let smooth_once = |v: &mut [f32]| {
+                        let mut tmp = v.to_vec();
+                        for i in 1..(v.len() - 1) {
+                            tmp[i] = 0.20 * v[i - 1] + 0.60 * v[i] + 0.20 * v[i + 1];
+                        }
+                        v.copy_from_slice(&tmp);
+                    };
+                    smooth_once(&mut hi_pk);
+                    smooth_once(&mut lo_pk);
+                    smooth_once(&mut hi_bd);
+                    smooth_once(&mut lo_bd);
+                }
+
+                self.pts_a.clear();
+                self.pts_b.clear();
+                self.pts_c.clear();
+                self.pts_d.clear();
+                for i in 0..m {
+                    let b = b_start + i;
+                    let i0 = b * stride;
+                    let i1 = ((b + 1) * stride).min(self.waves.len());
+                    let t_mid = (i0 as f32 + (i1 - i0) as f32 * 0.5) * 0.01;
+                    if t_mid < t_start || t_mid > t_end {
+                        continue;
+                    }
+                    let x = xs[i];
+                    self.pts_a.push(Vec2::new(x, wmid - hi_pk[i] * half_h));
+                    self.pts_b.push(Vec2::new(x, wmid + lo_pk[i] * half_h));
+                    self.pts_c.push(Vec2::new(x, wmid - hi_bd[i] * half_h));
+                    self.pts_d.push(Vec2::new(x, wmid + lo_bd[i] * half_h));
+                }
+                if self.pts_a.len() >= 2 {
+                    // Outer peak halo
+                    let peak_hi = Color::rgba(56, 178, 224, 58);
+                    let peak_mid = Color::rgba(32, 92, 134, 18);
+                    // Inner dense body
+                    let body_hi = Color::rgba(82, 208, 245, 135);
+                    let body_mid = Color::rgba(46, 132, 182, 48);
+                    let edge_col = Color::rgba(128, 226, 252, 195);
+
+                    d.draw_filled_curve(&self.pts_a, wmid, peak_hi, peak_mid);
+                    d.draw_filled_curve(&self.pts_b, wmid, peak_hi, peak_mid);
+                    d.draw_filled_curve(&self.pts_c, wmid, body_hi, body_mid);
+                    d.draw_filled_curve(&self.pts_d, wmid, body_hi, body_mid);
+                    d.draw_line_strip(&self.pts_a, 1.1, edge_col);
+                    d.draw_line_strip(&self.pts_b, 1.1, edge_col);
                 }
             }
-
-            self.pts_a.clear();
-            self.pts_b.clear();
-            let denom = (cols - 1).max(1) as f32;
-            for c in 0..cols {
-                let x = x_left + (c as f32 / denom) * span_px;
-                self.pts_a.push(Vec2::new(x, wmid - hi_env[c] * half_h));
-                self.pts_b.push(Vec2::new(x, wmid + lo_env[c] * half_h));
-            }
-            let fill_hi = Color::rgba(68, 196, 236, 115);
-            let fill_mid = Color::rgba(40, 118, 162, 34);
-            let edge_col = Color::rgba(110, 218, 248, 215);
-            d.draw_filled_curve(&self.pts_a, wmid, fill_hi, fill_mid);
-            d.draw_filled_curve(&self.pts_b, wmid, fill_hi, fill_mid);
-            d.draw_line_strip(&self.pts_a, 1.2, edge_col);
-            d.draw_line_strip(&self.pts_b, 1.2, edge_col);
         }
         // Event ticks on waveform: red for clips/overs, amber for clicks
         let slot_start = ((t_start.max(0.0) * 10.0).floor() as usize).min(self.slots.len());

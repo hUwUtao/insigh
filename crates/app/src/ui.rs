@@ -234,6 +234,14 @@ pub struct AnalyzerView {
     smooth_bins: Vec<f32>,
     /// Reusable smoothed hold buffer.
     smooth_hold: Vec<f32>,
+    /// Temporally smoothed UI display bins (chases `spectrum.bins` at 60 FPS with zero twitch).
+    disp_bins: Vec<f32>,
+    /// Temporally smoothed UI peak-hold bins.
+    disp_hold: Vec<f32>,
+    /// Temporally smoothed Slave pre-chain ghost bins.
+    disp_slave: Vec<f32>,
+    /// Slowly smoothed broadband midrange anchor (dB) for the tonal balance reference overlay.
+    tone_anchor_db: f32,
     /// Scratch buffer for curve points.
     curve_pts: Vec<Vec2>,
     /// Scratch buffer for spline-upsampled points.
@@ -293,6 +301,10 @@ impl AnalyzerView {
             spec_hf: None,
             smooth_bins: Vec::with_capacity(512),
             smooth_hold: Vec::with_capacity(512),
+            disp_bins: Vec::with_capacity(512),
+            disp_hold: Vec::with_capacity(512),
+            disp_slave: Vec::with_capacity(512),
+            tone_anchor_db: -36.0,
             curve_pts: Vec::with_capacity(512),
             spline_pts: Vec::with_capacity(1024),
             spline_amps: Vec::with_capacity(1024),
@@ -321,6 +333,63 @@ impl AnalyzerView {
     /// Reset integrated loudness history in the UI.
     pub fn clear_history(&mut self) {
         self.loudness_history.clear();
+        self.disp_bins.clear();
+        self.disp_hold.clear();
+        self.disp_slave.clear();
+        self.tone_anchor_db = -36.0;
+    }
+
+    /// Update UI-side temporal EMA + frequency-adaptive Gaussian smoothing for the spectrum curve.
+    fn update_smooth_spectrum(&mut self) {
+        let n = self.spectrum.bins.len();
+        if n < 2 {
+            return;
+        }
+        if self.disp_bins.len() != n {
+            self.disp_bins.clear();
+            self.disp_bins.extend_from_slice(&self.spectrum.bins);
+        }
+        if self.disp_hold.len() != self.spectrum.hold.len() {
+            self.disp_hold.clear();
+            self.disp_hold.extend_from_slice(&self.spectrum.hold);
+        }
+
+        if !self.paused {
+            let (atk, rel, hold_a) = match self.chart_smooth {
+                ChartSmooth::Fast => (0.72f32, 0.42f32, 0.55f32),
+                ChartSmooth::Smooth => (0.38, 0.18, 0.30),
+                ChartSmooth::Silky => (0.24, 0.11, 0.22),
+            };
+            for (d, &t) in self.disp_bins.iter_mut().zip(self.spectrum.bins.iter()) {
+                let a = if t > *d { atk } else { rel };
+                *d += (t - *d) * a;
+            }
+            for (d, &t) in self.disp_hold.iter_mut().zip(self.spectrum.hold.iter()) {
+                let a = if t > *d { 0.55 } else { hold_a };
+                *d += (t - *d) * a;
+            }
+            if !self.slave_spectrum.is_empty() {
+                if self.disp_slave.len() != self.slave_spectrum.len() {
+                    self.disp_slave.clear();
+                    self.disp_slave.extend_from_slice(&self.slave_spectrum);
+                } else {
+                    for (d, &t) in self.disp_slave.iter_mut().zip(self.slave_spectrum.iter()) {
+                        *d += (t - *d) * 0.18;
+                    }
+                }
+            }
+        }
+
+        smooth_spectrum_adaptive(&self.disp_bins, &mut self.smooth_bins, self.chart_smooth);
+        smooth_curve(
+            &self.disp_hold,
+            &mut self.smooth_hold,
+            match self.chart_smooth {
+                ChartSmooth::Fast => 0,
+                ChartSmooth::Smooth => 2,
+                ChartSmooth::Silky => 4,
+            },
+        );
     }
 
     /// Set the 3D mesh quality and sync camera resolution override.
@@ -622,6 +691,43 @@ fn smooth_curve(src: &[f32], dst: &mut Vec<f32>, passes: usize) {
     }
 }
 
+/// Frequency-adaptive Gaussian smoothing across log-spaced spectrum bins:
+/// keeps low-end fundamentals sharp while gently smoothing upper-mid/high comb-tooth jitter
+/// (Pro-Q / SPAN style fractional-octave look).
+fn smooth_spectrum_adaptive(src: &[f32], dst: &mut Vec<f32>, mode: ChartSmooth) {
+    dst.clear();
+    let n = src.len();
+    if n < 4 || mode == ChartSmooth::Fast {
+        dst.extend_from_slice(src);
+        return;
+    }
+    let (base_sigma, hi_sigma) = match mode {
+        ChartSmooth::Fast => return,
+        ChartSmooth::Smooth => (1.1f32, 3.2f32),
+        ChartSmooth::Silky => (1.8f32, 5.2f32),
+    };
+    dst.resize(n, 0.0);
+    let inv_n = 1.0 / (n - 1) as f32;
+    for i in 0..n {
+        let u = i as f32 * inv_n;
+        // Narrower kernel in bass (u < 0.25), wider fractional-octave kernel in mids/highs
+        let sigma = base_sigma + (hi_sigma - base_sigma) * u.powf(0.8);
+        let rad = (sigma * 2.2).ceil().clamp(1.0, 14.0) as isize;
+        let inv_2var = 0.5 / (sigma * sigma);
+        let lo = (i as isize - rad).max(0) as usize;
+        let hi = (i as isize + rad).min((n - 1) as isize) as usize;
+        let mut sum = 0.0f32;
+        let mut wsum = 0.0f32;
+        for j in lo..=hi {
+            let d = (j as f32) - (i as f32);
+            let w = (-d * d * inv_2var).exp();
+            sum += src[j] * w;
+            wsum += w;
+        }
+        dst[i] = if wsum > 0.0 { sum / wsum } else { src[i] };
+    }
+}
+
 /// Upsample a polyline using Catmull-Rom cubic interpolation for extra-smooth charts.
 fn catmull_rom_upsample(src: &[Vec2], dst: &mut Vec<Vec2>, subdivisions: usize, min_y: f32, max_y: f32) {
     dst.clear();
@@ -792,18 +898,12 @@ impl App for AnalyzerView {
                     d.draw_text(lbl, tx, plot.y + plot.h - 11.0, 8.0, Color::MUTED);
                 }
                 if self.spectrum.bins.len() >= 2 {
-                    let passes = match self.chart_smooth {
-                        ChartSmooth::Fast => 0,
-                        ChartSmooth::Smooth => 1,
-                        ChartSmooth::Silky => 3,
-                    };
+                    self.update_smooth_spectrum();
                     let subdiv = match self.chart_smooth {
                         ChartSmooth::Fast => 1,
                         ChartSmooth::Smooth => 2,
                         ChartSmooth::Silky => 3,
                     };
-                    smooth_curve(&self.spectrum.bins, &mut self.smooth_bins, passes);
-                    smooth_curve(&self.spectrum.hold, &mut self.smooth_hold, passes.min(1));
 
                     self.curve_pts.clear();
                     self.hold_pts.clear();
@@ -846,10 +946,22 @@ impl App for AnalyzerView {
                     if self.show_tone_overlay {
                         let ref_prof = self.story_view.profile.reference;
                         let tilt = ref_prof.target_tilt_db_per_oct();
-                        // Anchor reference curve near the current 1 kHz energy so it floats musically on the signal
-                        let u_1k = freq_to_norm(1000.0, min_f, max_f, self.freq_scale);
-                        let mid_idx = ((u_1k * n).round() as usize).min(self.smooth_bins.len() - 1);
-                        let anchor_db = (-96.0 + self.smooth_bins[mid_idx] * 96.0).clamp(-64.0, -14.0);
+                        // Calm broadband midrange anchor (200 Hz .. 4 kHz) with slow ~1.5 s EMA
+                        // so the reference corridor floats steadily instead of bouncing on transients.
+                        let u_lo = freq_to_norm(200.0, min_f, max_f, self.freq_scale);
+                        let u_hi = freq_to_norm(4000.0, min_f, max_f, self.freq_scale);
+                        let i_lo = ((u_lo * n).floor() as usize).min(self.smooth_bins.len() - 1);
+                        let i_hi = ((u_hi * n).ceil() as usize).clamp(i_lo, self.smooth_bins.len() - 1);
+                        let mut mid_sum = 0.0f32;
+                        for &v in &self.smooth_bins[i_lo..=i_hi] {
+                            mid_sum += v;
+                        }
+                        let mid_avg = mid_sum / (i_hi - i_lo + 1) as f32;
+                        let target_anchor = (-96.0 + mid_avg * 96.0).clamp(-64.0, -14.0);
+                        if !self.paused && mid_avg > 0.05 {
+                            self.tone_anchor_db += (target_anchor - self.tone_anchor_db) * 0.04;
+                        }
+                        let anchor_db = self.tone_anchor_db;
                         let steps = 48usize;
                         let mut ref_mid = Vec::with_capacity(steps);
                         let mut ref_hi = Vec::with_capacity(steps);
@@ -879,11 +991,13 @@ impl App for AnalyzerView {
                         );
                     }
 
-                    // Pre-chain Slave ghost curve when in MAIN mode
-                    if self.link_role == LinkRole::Main && self.slave_spectrum.len() >= 2 {
-                        let sn = (self.slave_spectrum.len() - 1) as f32;
-                        let mut ghost = Vec::with_capacity(self.slave_spectrum.len());
-                        for (i, &mag) in self.slave_spectrum.iter().enumerate() {
+                    // Pre-chain Slave ghost curve when in MAIN mode (smoothed)
+                    if self.link_role == LinkRole::Main && self.disp_slave.len() >= 2 {
+                        let mut ghost_smooth = Vec::with_capacity(self.disp_slave.len());
+                        smooth_spectrum_adaptive(&self.disp_slave, &mut ghost_smooth, self.chart_smooth);
+                        let sn = (ghost_smooth.len() - 1) as f32;
+                        let mut ghost = Vec::with_capacity(ghost_smooth.len());
+                        for (i, &mag) in ghost_smooth.iter().enumerate() {
                             let x = plot.x + (i as f32 / sn) * plot.w;
                             let y = plot.y + 8.0 + plot_inner_h * (1.0 - mag.clamp(0.0, 1.0));
                             ghost.push(Vec2::new(x, y));
@@ -978,18 +1092,12 @@ impl App for AnalyzerView {
                     );
                 }
                 if self.spectrum.bins.len() >= 2 {
-                    let passes = match self.chart_smooth {
-                        ChartSmooth::Fast => 0,
-                        ChartSmooth::Smooth => 1,
-                        ChartSmooth::Silky => 3,
-                    };
+                    self.update_smooth_spectrum();
                     let subdiv = match self.chart_smooth {
                         ChartSmooth::Fast => 1,
                         ChartSmooth::Smooth => 2,
                         ChartSmooth::Silky => 3,
                     };
-                    smooth_curve(&self.spectrum.bins, &mut self.smooth_bins, passes);
-                    smooth_curve(&self.spectrum.hold, &mut self.smooth_hold, passes.min(1));
                     self.curve_pts.clear();
                     self.hold_pts.clear();
                     let n = (self.smooth_bins.len() - 1) as f32;

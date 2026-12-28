@@ -119,14 +119,14 @@ pub enum DecayRate {
 }
 
 impl DecayRate {
-    /// `(release_coeff, hold_decay_per_hop)` pair.
+    /// `(attack_coeff, release_coeff, hold_decay_per_hop)` triple.
     #[inline]
-    pub const fn coeffs(self) -> (f32, f32) {
+    pub const fn coeffs(self) -> (f32, f32, f32) {
         match self {
-            Self::Fast => (0.42, 0.014),
-            Self::Medium => (0.18, 0.0045),
-            Self::Slow => (0.075, 0.0018),
-            Self::VerySlow => (0.032, 0.0006),
+            Self::Fast => (0.55, 0.28, 0.010),
+            Self::Medium => (0.32, 0.12, 0.0032),
+            Self::Slow => (0.18, 0.055, 0.0014),
+            Self::VerySlow => (0.09, 0.025, 0.0005),
         }
     }
 
@@ -416,9 +416,9 @@ impl SpectrumAnalyzer {
             db_floor: -96.0,
             db_ceil: 0.0,
             tilt_db_per_oct: 0.0,
-            attack: 0.65,
-            release: 0.18,
-            hold_decay: 0.004,
+            attack: 0.32,
+            release: 0.12,
+            hold_decay: 0.0032,
             seq: 0,
             row_scratch: SpectrogramRow::default(),
         }
@@ -556,10 +556,11 @@ impl SpectrumAnalyzer {
         }
     }
 
-    /// Set spectrum release and peak-hold decay rate.
+    /// Set spectrum attack, release, and peak-hold decay rate.
     #[inline]
     pub fn set_decay_rate(&mut self, rate: DecayRate) {
-        let (rel, hold) = rate.coeffs();
+        let (atk, rel, hold) = rate.coeffs();
+        self.attack = atk;
         self.release = rel;
         self.hold_decay = hold;
     }
@@ -695,13 +696,19 @@ impl SpectrumAnalyzer {
                 }
                 TransformMode::Fft | TransformMode::Psd => {
                     let pow = if i1 > i0 + 1 {
+                        // Energy-weighted RMS/peak blend: keeps narrow resonances visible
+                        // while eliminating high-frequency random bin-to-bin twitching.
                         let mut peak = self.mag_pow[i0];
+                        let mut sum = self.mag_pow[i0];
+                        let cnt = (i1 - i0 + 1) as f32;
                         for &p in &self.mag_pow[i0 + 1..=i1] {
                             if p > peak {
                                 peak = p;
                             }
+                            sum += p;
                         }
-                        peak
+                        let avg = sum / cnt;
+                        0.65 * avg + 0.35 * peak
                     } else {
                         let p0 = self.mag_pow[i0];
                         let p1 = self.mag_pow[(i0 + 1).min(max_bin)];
